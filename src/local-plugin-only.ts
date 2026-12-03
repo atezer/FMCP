@@ -46,8 +46,8 @@ import {
 	extractBlockingNodeIds,
 } from "./core/blocking-tracker.js";
 import {
-	GUIDE_SKILL_NAMES,
 	bootstrapInjector,
+	includeGuideSchema,
 } from "./core/bootstrap-injector.js";
 import { registerReadEverythingTools } from "./tools/read-everything.js";
 import { writeFileSync, mkdirSync } from "node:fs";
@@ -525,7 +525,7 @@ export async function main() {
 		"figma_list_connected_files",
 		{
 			description:
-				"List connected Figma/FigJam plugin instances (Desktop and browser): fileKey, fileName, connection time. Use when several windows or agents are active; pass the fileKey (or figmaUrl) to other tools to target one file.",
+				"List connected Figma/FigJam plugin instances (Desktop and browser): fileKey, fileName, connection time. Use when several windows or agents are active; pass the fileKey (or figmaUrl) to other tools to target one file. Without fileKey, calls go to the last connected file.",
 			inputSchema: {},
 			annotations: { readOnlyHint: true },
 		},
@@ -1472,7 +1472,7 @@ export async function main() {
 		"figma_validate_screen",
 		{
 			description:
-				"Validate a screen against design-system discipline: compliance score (0-100) over instance coverage, token binding coverage and auto-layout coverage. Run AFTER creating a screen; if score < minScore, delete the screen and rebuild it with DS components + token bindings. `breakdown` includes `coverage` (fills/paddings/radius/itemSpacing/textStyle bind ratios) and `overflow` (root auto-layout overflow). For hardcoded samples + primitive fallback list use figma_scan_ds_compliance. Read-only.",
+				"Validate a screen against design-system discipline: compliance score (0-100) over instance coverage, token binding coverage and auto-layout coverage. Run AFTER creating a screen; if score < minScore, fix the violations and re-validate; after 3 failures ask the user before rebuilding. `breakdown` includes `coverage` (fills/paddings/radius/itemSpacing/textStyle bind ratios) and `overflow` (root auto-layout overflow). For hardcoded samples + primitive fallback list use figma_scan_ds_compliance. Read-only.",
 			inputSchema: {
 				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
 				fileKey: z.string().optional().describe(FILE_KEY_DESC),
@@ -3424,8 +3424,7 @@ export async function main() {
 			description:
 				"Check if F-MCP ATezer Bridge plugin is connected and list all connected files. No REST API or token. _bootstrap carries the working rules on every call.",
 			inputSchema: {
-				includeGuide: z
-					.union([z.boolean(), z.enum(GUIDE_SKILL_NAMES), z.literal("full")])
+				includeGuide: includeGuideSchema
 					.optional()
 					.describe(
 						'Workflow guide for clients that cannot load skill files. true: embedded essentials + index; "<skill-name>": that skill\'s full text; "full": all five (large).',

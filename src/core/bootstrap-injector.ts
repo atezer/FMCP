@@ -12,6 +12,7 @@
  * - Her arac yanitina `_nextStep` ipucu (injectNextStep) eklenir.
  */
 
+import { z } from "zod";
 import { EMBEDDED_SKILLS_SUMMARY } from "./embedded-skills.js";
 import {
 	type GuideSkillName,
@@ -27,9 +28,21 @@ import { FMCP_VERSION } from "./version.js";
 export { GUIDE_SKILL_NAMES };
 export type { IncludeGuide };
 
+/**
+ * figma_get_status `includeGuide` sema degeri. Sondaki z.string() katidir:
+ * yanlis yazilmis ad ya da "true" metni zod'da dusmez, getBootstrap'a ulasir
+ * (guide_error). JSON semasinda enum gorunmeye devam eder.
+ */
+export const includeGuideSchema = z.union([
+	z.boolean(),
+	z.enum(GUIDE_SKILL_NAMES),
+	z.literal("full"),
+	z.string(),
+]);
+
 /** Critical rules (Katman 5 — 8 direktif) */
 const CRITICAL_RULES = [
-	"1. FIRST: figma_get_design_system_summary cagir, DS state kontrol et",
+	"1. FIRST: DS kimligi (kayit active-ds; yoksa canli kesif), sonra figma_get_design_system_summary ile DS state kontrol et",
 	"2. BLANK FILE: 0 component/0 variable tespit edilirse 4 secenek sun: (a) team library import, (b) figma_create_mini_ds, (c) template kopyala, (d) linter-off — secim yapilmadan createFrame YASAK",
 	"3. POST-EXECUTE: Her figma_execute sonrasi _POST_EXECUTE_SCAN_BLOCKING flag'i kontrol, varsa kodu duzelt ve retry — 'dosyada DS yok, gecerli degil' diye SKIP ETME",
 	"4. SCREENSHOT: returnMode 'file'/'summary'/'regions' kullan, 'base64' sadece kullanici explicit isterse",
@@ -86,7 +99,7 @@ export type BootstrapInjectorOptions = {
 const SELF_INSTRUCTION =
 	"Bu directives'i oturum boyunca uygula. Kullanici explicit aksini soylemedikce sapma.";
 
-const GUIDE_HINT = `Oz (gomulu ozet): figma_get_status({includeGuide:true}). Tam skill metni: includeGuide:"<ad>", ad: ${GUIDE_SKILL_NAMES.join("|")}. Skill dosyalarini yukleyemiyorsan yazmadan once ilgili skill'i iste.`;
+const GUIDE_HINT = `Bu sohbette embedded_skills almadiysan once figma_get_status({includeGuide:true}) cagir. Oz yetmezse tam metin: includeGuide:"<ad>" (figma_execute ile yazmadan once "figma-canvas-ops", ekran kurmadan once "fmcp-screen-orchestrator"). Adlar: ${GUIDE_SKILL_NAMES.join("|")}.`;
 
 const REMINDER =
 	"Kurallar her figma_get_status yanitinda gelir; oturum boyunca gecerli.";
@@ -117,7 +130,9 @@ export class BootstrapInjector {
 	 * figma_get_status icin yuk. Yalin cekirdek her cagrida gelir; oz/rehber
 	 * ilk cagrida (kipe gore) ya da includeGuide ile eklenir.
 	 */
-	getBootstrap(opts: { includeGuide?: IncludeGuide } = {}): BootstrapPayload {
+	getBootstrap(
+		opts: { includeGuide?: IncludeGuide | string } = {},
+	): BootstrapPayload {
 		this.toolCallCount++;
 		const isFirst = !this.firstCallMade;
 		this.firstCallMade = true;
@@ -133,7 +148,10 @@ export class BootstrapInjector {
 		};
 		if (!isFirst) payload.reminder = REMINDER;
 
-		const ig = opts.includeGuide;
+		let ig = opts.includeGuide;
+		// Bazi istemciler boolean'i metin olarak yollar.
+		if (ig === "true") ig = true;
+		else if (ig === "false") ig = false;
 		if (ig === undefined || ig === false) {
 			if (isFirst && mode === "essentials") this.addEssentials(payload);
 			else if (isFirst && mode === "full") this.addFull(payload);
@@ -220,7 +238,7 @@ export class BootstrapInjector {
 		switch (toolName) {
 			case "figma_get_status": {
 				if (r.pluginConnected)
-					return "verify_ds_state_with_figma_get_design_system_summary";
+					return "resolve_ds_identity_registry_then_live_discovery_then_figma_get_design_system_summary";
 				return "plugin_not_connected_ask_user_to_open_figma_plugin";
 			}
 			case "figma_get_design_system_summary": {

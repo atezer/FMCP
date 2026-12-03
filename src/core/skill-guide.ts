@@ -43,6 +43,21 @@ export function stripFrontmatter(md: string): string {
 	return (after === -1 ? "" : text.slice(after + 1)).trim();
 }
 
+/**
+ * Tam metinden EMBEDDED oz blogunu ve HTML yorum satirlarini cikarir
+ * (oz zaten ayri gelir; tam metinde tekrar tasinmaz).
+ */
+export function stripEmbeddedAndComments(md: string): string {
+	return md
+		.replace(
+			/^<!-- EMBEDDED:START -->[ \t]*\n[\s\S]*?^<!-- EMBEDDED:END -->[ \t]*$/gm,
+			"",
+		)
+		.replace(/<!--[\s\S]*?-->/g, "")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
+}
+
 /** ESM altinda bu dosyanin dizini (file:// yigin satirindan); bulunamazsa undefined. */
 export function moduleDirFromStack(
 	stack = new Error().stack ?? "",
@@ -56,8 +71,8 @@ export function moduleDirFromStack(
 	}
 }
 
-/** Paket `skills/` klasoru icin aday dizinler (ESM dist/core, ts-jest CJS, cwd). */
-function candidateSkillRoots(): string[] {
+/** Paket `skills/` klasoru icin aday dizinler (ESM dist/core, ts-jest CJS, giris dosyasi). */
+export function candidateSkillRoots(): string[] {
 	const dirs: string[] = [];
 	// CJS (ts-jest) ve derlenmis dist/core: __dirname = <kok>/{src,dist}/core
 	if (typeof __dirname !== "undefined") {
@@ -78,7 +93,7 @@ function candidateSkillRoots(): string[] {
 			// giris yolu cozulemedi; sonraki aday
 		}
 	}
-	dirs.push(resolve(process.cwd(), "skills"));
+	// cwd adayi yok: baska bir projenin skills/ klasorunu rehber diye sunabilirdi.
 	return dirs;
 }
 
@@ -89,8 +104,8 @@ export const defaultSkillReader: SkillReader = (name) => {
 	let lastErr: unknown;
 	for (const root of candidateSkillRoots()) {
 		try {
-			return stripFrontmatter(
-				readFileSync(join(root, name, "SKILL.md"), "utf8"),
+			return stripEmbeddedAndComments(
+				stripFrontmatter(readFileSync(join(root, name, "SKILL.md"), "utf8")),
 			);
 		} catch (e) {
 			lastErr = e;

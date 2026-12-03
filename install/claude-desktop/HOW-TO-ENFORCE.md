@@ -88,7 +88,7 @@ v1.9.7'den itibaren kullanıcı **HİÇ setup yapmadan** (Project Knowledge boş
 
 Beklenen akış:
 
-1. Claude `figma_get_status` çağırır → response'ta `_bootstrap.critical_rules` (8 kural) + `_bootstrap.embedded_skills` (~9K token skill özeti) okunur
+1. Claude `figma_get_status` çağırır → response'ta `_bootstrap.critical_rules` (8 kural) + `_bootstrap.embedded_skills` (beş skill'in özü, ≈7,9K karakter; v1.10.3'ten beri) okunur. Özet yetmezse Claude `figma_get_status({includeGuide:"<skill adı>"})` ile o skill'in tam metnini ister. Aynı sunucu sürecindeki sonraki sohbetler özü kendiliğinden almaz; `guide_hint` modele `includeGuide:true` ile istemesini söyler. Eski davranış (her şeyin tam metni ilk yanıtta) için `FMCP_BOOTSTRAP=full`.
 2. `figma_get_design_system_summary` çağrılır → 0 component ise `_nextStep: "BLANK_FILE_DIALOG_REQUIRED"` döner
 3. Claude `AskUserQuestion` ile 4 seçenek sunar:
    - (a) Team library import

@@ -10,8 +10,8 @@ import { join } from "node:path";
 type Item = { kind: string; text: string; dynamic?: boolean; via?: string };
 type Tool = { name: string; chars: number; items: Item[] };
 
-/** v1.10.3 ölçümü (36.600) + ~%3 pay. Artırmak yerine yeni metni kısalt. */
-const TOTAL_BUDGET = 37700;
+/** v1.10.3 ölçümü (37.156; depthSchema describe'ları dahil) + ~%0,7 pay. Artırmak yerine yeni metni kısalt. */
+const TOTAL_BUDGET = 37400;
 /** Tek bir araç açıklamasının üst sınırı. */
 const MAX_DESCRIPTION = 1000;
 
@@ -74,6 +74,16 @@ describe("araç açıklamaları bütçesi", () => {
 			t.items.filter((i) => i.dynamic).map(() => t.name),
 		);
 		expect(dyn).toEqual([]);
+	});
+
+	it("fonksiyonla üretilen şemalar (depthSchema) çözülüp sayılıyor", () => {
+		const via = m.tools.filter((t) =>
+			t.items.some((i) => i.via === "depthSchema" && i.text.length > 0),
+		);
+		expect(via.map((t) => t.name).sort()).toEqual([
+			"figma_get_design_context",
+			"figma_get_file_data",
+		]);
 	});
 
 	it("ortak hedef-dosya metni kısa ve tek tip", () => {

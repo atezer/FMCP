@@ -40,18 +40,28 @@ export const MAX_COMBINED_CHARS = 8000;
 
 export class GeneratorError extends Error {}
 
+/** Isaret yalniz satir basinda, tek basina bir satir olarak taninir (duzyazidaki anma sayilmaz). */
+function markerLines(md, marker) {
+	const esc = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const re = new RegExp(`^[ \\t]*${esc}[ \\t]*$`, "gm");
+	return [...md.matchAll(re)].map((m) => ({ index: m.index, end: m.index + m[0].length }));
+}
+
 export function extractEmbedded(md, skillName) {
-	const startIdx = md.indexOf(MARKER_START);
-	const endIdx = md.indexOf(MARKER_END);
-	if (startIdx === -1 || endIdx === -1) {
+	const text = md.replace(/\r\n?/g, "\n");
+	const starts = markerLines(text, MARKER_START);
+	const ends = markerLines(text, MARKER_END);
+	if (starts.length !== 1 || ends.length !== 1) {
+		const bad = starts.length !== 1 ? MARKER_START : MARKER_END;
+		const n = starts.length !== 1 ? starts.length : ends.length;
 		throw new GeneratorError(
-			`${skillName}: ${startIdx === -1 ? MARKER_START : MARKER_END} isareti yok`,
+			`${skillName}: ${bad} satir basinda tam bir kez olmali (bulunan: ${n})`,
 		);
 	}
-	if (endIdx < startIdx) {
+	if (ends[0].index < starts[0].end) {
 		throw new GeneratorError(`${skillName}: EMBEDDED isaretleri ters sirada`);
 	}
-	const inner = md.slice(startIdx + MARKER_START.length, endIdx).trim();
+	const inner = text.slice(starts[0].end, ends[0].index).trim();
 	if (!inner) {
 		throw new GeneratorError(`${skillName}: isaretler arasi bos`);
 	}
@@ -89,7 +99,10 @@ export function buildSections(root) {
 		if (!existsSync(full)) {
 			throw new GeneratorError(`${name}: dosya yok (${rel})`);
 		}
-		const text = minifyMarkdown(extractEmbedded(readFileSync(full, "utf8"), name));
+		// "## Oz" basligi atilir: bolum zaten "### <ad>" ile baslar.
+		const text = minifyMarkdown(
+			extractEmbedded(readFileSync(full, "utf8"), name).replace(/^## Öz[ \t]*\n/, ""),
+		);
 		if (!text) throw new GeneratorError(`${name}: sadelestirme sonrasi bos`);
 		if (text.includes("<!--")) {
 			throw new GeneratorError(`${name}: ozde kapanmamis HTML yorumu`);
@@ -174,13 +187,14 @@ export function generate(opts = {}) {
 	return 0;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
 	const o = { check: false };
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === "--check") o.check = true;
-		else if (a === "--root") o.root = argv[++i];
-		else if (a === "--out") o.out = argv[++i];
+		else if (a === "--root" && argv[i + 1] !== undefined) o.root = argv[++i];
+		else if (a === "--out" && argv[i + 1] !== undefined) o.out = argv[++i];
+		else throw new GeneratorError(`bilinmeyen ya da eksik arguman: ${a}`);
 	}
 	return o;
 }
@@ -195,5 +209,13 @@ function isDirectRun() {
 }
 
 if (isDirectRun()) {
-	process.exit(generate(parseArgs(process.argv.slice(2))));
+	let opts;
+	try {
+		opts = parseArgs(process.argv.slice(2));
+	} catch (e) {
+		if (!(e instanceof GeneratorError)) throw e;
+		console.error(`[generate-embedded-skills] HATA: ${e.message}`);
+		process.exit(2);
+	}
+	process.exit(generate(opts));
 }
