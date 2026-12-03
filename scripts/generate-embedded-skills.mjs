@@ -125,7 +125,8 @@ export function renderOutput(combined) {
  * prepublishOnly kancasinda yeniden uretilir.
  */
 
-export const EMBEDDED_SKILL_NAMES = ${JSON.stringify(SKILL_NAMES)} as const;
+export const EMBEDDED_SKILL_NAMES = [
+${SKILL_NAMES.map((n) => `\t${JSON.stringify(n)},\n`).join("")}] as const;
 
 export const EMBEDDED_SKILLS_SUMMARY = \`${escapeTemplateLiteral(combined)}\`;
 

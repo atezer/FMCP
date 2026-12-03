@@ -8,7 +8,13 @@
  * prepublishOnly kancasinda yeniden uretilir.
  */
 
-export const EMBEDDED_SKILL_NAMES = ["fmcp-intent-router","fmcp-screen-orchestrator","figma-canvas-ops","fmcp-screen-recipes","fmcp-project-rules"] as const;
+export const EMBEDDED_SKILL_NAMES = [
+	"fmcp-intent-router",
+	"fmcp-screen-orchestrator",
+	"figma-canvas-ops",
+	"fmcp-screen-recipes",
+	"fmcp-project-rules",
+] as const;
 
 export const EMBEDDED_SKILLS_SUMMARY = `### fmcp-intent-router
 Her F-MCP talebinin giriş kapısı. Yıkıcı işlem ve yeni ekran kurmadan önce özet onayı alınmadan yazma aracı (\`figma_execute\`, \`figma_create_frame\`, \`figma_clone_screen_to_device\`) çalıştırma.
