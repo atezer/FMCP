@@ -263,12 +263,23 @@ export function interpretReply(
 	};
 }
 
-function categorizeThrown(
+export function categorizeThrown(
 	method: ReadMethod,
 	msg: string,
+	err?: unknown,
 ): Record<string, unknown> {
-	if (/did not answer in time/i.test(msg))
+	// Structured flag first (plugin >= 1.10.3 on every handler); the text match is the fallback for older plugins.
+	const o = (err && typeof err === "object" ? err : {}) as Record<
+		string,
+		unknown
+	>;
+	if (o.networkStalled === true || /did not answer in time/i.test(msg))
 		return failure("NETWORK_STALLED", msg, {
+			...(typeof o.api === "string" && { api: o.api }),
+			...(typeof o.waitedMs === "number" && { waitedMs: o.waitedMs }),
+			...(typeof o.restFallback === "string" && {
+				restFallback: o.restFallback,
+			}),
 			hint: networkStalledHint(method),
 		});
 	if (/timed out/i.test(msg))
@@ -336,7 +347,7 @@ export function registerReadEverythingTools(deps: ReadEverythingDeps): void {
 			reply = await conn[method](compact(pluginParams));
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
-			return jsonResponse(decorate(categorizeThrown(method, msg)), true);
+			return jsonResponse(decorate(categorizeThrown(method, msg, err)), true);
 		}
 		const interpreted = interpretReply(method, reply, tooLargeExtra);
 		if (!interpreted.ok) return jsonResponse(decorate(interpreted.error), true);

@@ -496,6 +496,53 @@ console.log = function() { _pushLog('log', arguments); _origLog.apply(console, a
 console.warn = function() { _pushLog('warn', arguments); _origWarn.apply(console, arguments); };
 console.error = function() { _pushLog('error', arguments); _origError.apply(console, arguments); };
 
+// ---- Structured failure fields on EVERY failed reply ------------------------------------------------
+// A budget/network failure (fmcpReadBudget) carries {networkStalled, api, waitedMs, restFallback?}. The nine
+// newer read handlers copy those fields into their reply; the many older catch blocks send only
+// `error: message`. Instead of editing each catch block, the failure fields are remembered per error
+// message and merged into the failed reply on its way through figma.ui.postMessage (one choke point).
+// The message text itself never changes (an older bridge server matches on it).
+var FMCP_EXTRA_MEMORY_MAX = 40;
+var FMCP_EXTRA_MEMORY_TTL_MS = 120000;
+var FMCP_EXTRA_RESERVED = { type: 1, requestId: 1, success: 1, error: 1 };
+var fmcpRecentExtras = [];
+
+function fmcpRememberExtra(message, extra) {
+  if (typeof message !== 'string' || message.length < 8 || !extra || typeof extra !== 'object') return;
+  fmcpRecentExtras.push({ message: message, extra: extra, at: Date.now() });
+  while (fmcpRecentExtras.length > FMCP_EXTRA_MEMORY_MAX) fmcpRecentExtras.shift();
+}
+
+// Merges the remembered fields of the error behind `reply.error` into a failed reply (fields already
+// on the reply win). The matching entry is consumed so one failure is never attributed twice.
+function fmcpAttachFailureExtra(reply) {
+  if (!reply || typeof reply !== 'object' || reply.success !== false || typeof reply.error !== 'string') return reply;
+  var now = Date.now();
+  for (var i = fmcpRecentExtras.length - 1; i >= 0; i--) {
+    var entry = fmcpRecentExtras[i];
+    if (now - entry.at > FMCP_EXTRA_MEMORY_TTL_MS) { fmcpRecentExtras.splice(i, 1); continue; }
+    if (reply.error.indexOf(entry.message) === -1) continue;
+    fmcpRecentExtras.splice(i, 1);
+    for (var k in entry.extra) {
+      if (Object.prototype.hasOwnProperty.call(entry.extra, k) && !FMCP_EXTRA_RESERVED[k] && reply[k] === undefined) reply[k] = entry.extra[k];
+    }
+    break;
+  }
+  return reply;
+}
+
+try {
+  (function () {
+    var uiApi = figma.ui;
+    var rawPost = uiApi && uiApi.postMessage;
+    if (typeof rawPost !== 'function') return;
+    uiApi.postMessage = function (message, options) {
+      try { fmcpAttachFailureExtra(message); } catch (e) { /* never block a reply */ }
+      return rawPost.call(uiApi, message, options);
+    };
+  })();
+} catch (e) { /* the per-handler copies (read handlers, batch) still work */ }
+
 console.log('🌉 [F-MCP ATezer Bridge] Plugin loaded and ready');
 
 // Start compact; UI asks for dynamic resize based on content.
@@ -1040,6 +1087,7 @@ var FMCP_READ_CLONE_START = -18;
 function fmcpReadFail(message, extra) {
   var e = new Error(message);
   e.fmcpExtra = extra || null;
+  fmcpRememberExtra(message, e.fmcpExtra);
   return e;
 }
 
@@ -1051,6 +1099,7 @@ function fmcpReadFail(message, extra) {
 var FMCP_READ_BUDGETS = {
   getNode: 10000,
   loadPage: 15000,
+  loadPageMax: 60000, // ceiling of the scaled loadPage budget (fmcpLoadPageBudget)
   categories: 5000,
   devResources: 12000,
   getBytes: 20000,
@@ -1122,6 +1171,7 @@ function fmcpReadBudget(p, ms, api, req) {
       clearTimeout(timer);
       if (e && typeof e === 'object' && !e.fmcpExtra && FMCP_NETWORK_ERROR_RE.test(String(e.message || ''))) {
         e.fmcpExtra = fmcpNetworkExtra(api, Date.now() - started);
+        fmcpRememberExtra(String(e.message || ''), e.fmcpExtra); // older catch blocks send only the text; the reply still gets these fields
       }
       reject(e);
     });
@@ -1196,6 +1246,17 @@ async function fmcpReadGetNode(nodeId, req) {
   return node;
 }
 
+// The first page.loadAsync of a big page can legitimately take longer than the fixed budget. It gets
+// half of the request's remaining time, between the fixed budget and loadPageMax; fmcpReadBudget still caps
+// it at the request deadline. Without a known deadline the fixed budget applies.
+function fmcpLoadPageBudget(req) {
+  var fixed = FMCP_READ_BUDGETS.loadPage;
+  if (req && typeof req.__fmcpDeadline === 'number') {
+    return Math.max(fixed, Math.min(FMCP_READ_BUDGETS.loadPageMax, Math.floor((req.__fmcpDeadline - Date.now()) / 2)));
+  }
+  return fixed;
+}
+
 // Dynamic-page access: the page that holds a node must be loaded before its
 // descendants are read. Returns the page node (or null for the document).
 async function fmcpReadLoadPageOf(node, req) {
@@ -1203,7 +1264,7 @@ async function fmcpReadLoadPageOf(node, req) {
   for (var guard = 0; cur && guard < 200; guard++) {
     var t = fmcpRead(cur, 'type');
     if (t === 'PAGE') {
-      if (typeof fmcpRead(cur, 'loadAsync') === 'function') await fmcpReadBudget(cur.loadAsync(), FMCP_READ_BUDGETS.loadPage, 'page.loadAsync', req);
+      if (typeof fmcpRead(cur, 'loadAsync') === 'function') await fmcpReadBudget(cur.loadAsync(), fmcpLoadPageBudget(req), 'page.loadAsync', req);
       return cur;
     }
     if (t === 'DOCUMENT') return null;
@@ -1556,7 +1617,7 @@ async function fmcpGetMeasurements(msg) {
   if (typeof fmcpRead(page, 'getMeasurements') !== 'function') {
     throw fmcpReadFail('getMeasurements is not available on this page/editor.', { supported: false });
   }
-  if (typeof fmcpRead(page, 'loadAsync') === 'function') await fmcpReadBudget(page.loadAsync(), FMCP_READ_BUDGETS.loadPage, 'page.loadAsync', msg);
+  if (typeof fmcpRead(page, 'loadAsync') === 'function') await fmcpReadBudget(page.loadAsync(), fmcpLoadPageBudget(msg), 'page.loadAsync', msg);
   var maxItems = fmcpReadInt(msg.maxItems, FMCP_READ_DEFAULT_MAX_ITEMS, 1, 20000);
   var list;
   try { list = page.getMeasurements(); } catch (e) {

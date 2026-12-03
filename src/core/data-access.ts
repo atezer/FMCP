@@ -371,10 +371,12 @@ export async function runComponentSearch(
 	let fallback = false;
 	if (!result) {
 		try {
-			result = await fetchComponents({
-				currentPageOnly: p.currentPageOnly,
-				limit: undefined,
-			});
+			result = throwIfPluginFailure(
+				await fetchComponents({
+					currentPageOnly: p.currentPageOnly,
+					limit: undefined,
+				}),
+			);
 			// only a payload the plugin did not cut at its own limit is a stable full list
 			if (result?.data && result.data.truncatedByLimit !== true)
 				scanCache?.set(result);
@@ -384,10 +386,12 @@ export async function runComponentSearch(
 			// Full scan did not finish in time (huge file): previous behaviour, the plugin
 			// stops at offset+limit. Never cached, never claims a total.
 			fallback = true;
-			result = await fetchComponents({
-				currentPageOnly: p.currentPageOnly,
-				limit: Math.max(0, Math.floor(p.offset ?? 0)) + limit,
-			});
+			result = throwIfPluginFailure(
+				await fetchComponents({
+					currentPageOnly: p.currentPageOnly,
+					limit: Math.max(0, Math.floor(p.offset ?? 0)) + limit,
+				}),
+			);
 		}
 	}
 	const data = result?.data;
@@ -418,9 +422,33 @@ export interface ComponentScanCache {
 }
 
 /**
- * True when a full component scan ran out of time: the bridge/UI "timed out" texts, or the plugin's
- * own budget error ("Figma did not answer in time", structured flag networkStalled:true).
- * Both old message texts stay recognised.
+ * A plugin reply `{success:false, error, networkStalled?, ...}` becomes an Error whose message is the
+ * plugin's text and whose networkStalled / api / waitedMs / restFallback properties carry the structured
+ * fields, so `isScanTimeout` (and the fallback behind it) sees the flag. Any other reply passes through.
+ */
+export function throwIfPluginFailure<T>(reply: T): T {
+	if (
+		reply &&
+		typeof reply === "object" &&
+		(reply as { success?: unknown }).success === false
+	) {
+		const r = reply as Record<string, unknown>;
+		const err = new Error(
+			typeof r.error === "string" ? r.error : "Plugin reported failure",
+		) as Error & Record<string, unknown>;
+		if (r.networkStalled === true) err.networkStalled = true;
+		if (typeof r.api === "string") err.api = r.api;
+		if (typeof r.waitedMs === "number") err.waitedMs = r.waitedMs;
+		if (typeof r.restFallback === "string") err.restFallback = r.restFallback;
+		throw err;
+	}
+	return reply;
+}
+
+/**
+ * True when a full component scan ran out of time: the structured flag networkStalled:true (checked
+ * first), or, for an older plugin that sends only text, the bridge/UI "timed out" and the plugin's
+ * "Figma did not answer in time" messages.
  */
 export function isScanTimeout(e: unknown): boolean {
 	if (e && typeof e === "object") {

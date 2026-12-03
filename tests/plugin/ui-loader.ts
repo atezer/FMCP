@@ -57,7 +57,7 @@ export function loadUiEnv(): any {
 	const scripts = [...html.matchAll(/<script(?![^>]*\ssrc)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
 	const sockets: any[] = [];
 	const parentPosted: any[] = [];
-	const store: { token: { token: string; expiresAt: number } | null } = { token: null };
+	const store: { token: { token: string; expiresAt: number } | null; holdAcks: boolean; pendingAcks: Array<() => void> } = { token: null, holdAcks: false, pendingAcks: [] };
 	class RecordingWebSocket {
 		readyState = 0;
 		sent: any[] = [];
@@ -105,9 +105,13 @@ export function loadUiEnv(): any {
 				const pm = m && m.pluginMessage;
 				if (!pm) return;
 				// stands in for code.js + figma.clientStorage (answers at once)
-				if (pm.type === "SAVE_TOKEN") store.token = { token: pm.token, expiresAt: pm.expiresAt };
-				else if (pm.type === "DELETE_TOKEN") store.token = null;
-				else if (pm.type === "GET_TOKEN")
+				if (pm.type === "SAVE_TOKEN" || pm.type === "DELETE_TOKEN") {
+						store.token = pm.type === "SAVE_TOKEN" ? { token: pm.token, expiresAt: pm.expiresAt } : null;
+						// code.js acknowledges every write; tests can hold the acknowledgement back (store.holdAcks)
+						const ack = () => win.onmessage({ data: { pluginMessage: { type: pm.type === "SAVE_TOKEN" ? "TOKEN_SAVED" : "TOKEN_DELETED", success: true } } });
+						if (store.holdAcks) store.pendingAcks.push(ack);
+						else ack();
+					} else if (pm.type === "GET_TOKEN")
 					win.onmessage({ data: { pluginMessage: { type: "TOKEN_CURRENT", token: store.token ? store.token.token : null, expiresAt: store.token ? store.token.expiresAt : 0 } } });
 			},
 		},
@@ -136,12 +140,13 @@ export function loadUiEnv(): any {
 export interface SimBridge {
 	clientName?: string;
 	bridgeVersion?: string | null; // null / undefined => field absent in welcome (old server)
+	bridgeInstanceId?: string; // v1.10.3 bridge: per-process id in welcome (absent for an older bridge)
 }
 export function loadUiSim(initial: Record<number, SimBridge> = {}, opts: { blackhole?: number[] } = {}): any {
 	const html = fs.readFileSync(path.resolve(__dirname, "../../f-mcp-plugin/ui.html"), "utf8");
 	const scripts = [...html.matchAll(/<script(?![^>]*\ssrc)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
 	const bridges: Record<number, SimBridge> = { ...initial };
-	const store: { token: { token: string; expiresAt: number } | null } = { token: null };
+	const store: { token: { token: string; expiresAt: number } | null; holdAcks: boolean; pendingAcks: Array<() => void> } = { token: null, holdAcks: false, pendingAcks: [] };
 	const created: { url: string; port: number; ws: any }[] = [];
 	const parentPosted: any[] = [];
 	let now = 0;
@@ -205,18 +210,19 @@ export function loadUiSim(initial: Record<number, SimBridge> = {}, opts: { black
 				const b = bridges[this.port];
 				const welcome: any = { type: "welcome", port: this.port, clientName: b.clientName || "Claude" };
 				if (b.bridgeVersion) welcome.bridgeVersion = b.bridgeVersion;
+				if (b.bridgeInstanceId) welcome.bridgeInstanceId = b.bridgeInstanceId;
 				addTimer(() => this.onmessage && this.onmessage({ data: JSON.stringify(welcome) }), 5);
 			}
 		}
 		close() {
 			if (this.readyState === 3) return;
 			this.readyState = 3;
-			addTimer(() => this.onclose && this.onclose(), 0);
+			addTimer(() => this.onclose && this.onclose({ code: 1005 }), 0);
 		}
-		/** test helper: the server side drops the connection */
-		drop() {
+		/** test helper: the server side drops the connection (optionally with a WebSocket close code) */
+		drop(code?: number) {
 			this.readyState = 3;
-			this.onclose && this.onclose();
+			this.onclose && this.onclose(code === undefined ? undefined : { code });
 		}
 	}
 
@@ -265,9 +271,13 @@ export function loadUiSim(initial: Record<number, SimBridge> = {}, opts: { black
 				const pm = m && m.pluginMessage;
 				if (!pm) return;
 				// stands in for code.js + figma.clientStorage
-				if (pm.type === "SAVE_TOKEN") store.token = { token: pm.token, expiresAt: pm.expiresAt };
-				else if (pm.type === "DELETE_TOKEN") store.token = null;
-				else if (pm.type === "GET_TOKEN")
+				if (pm.type === "SAVE_TOKEN" || pm.type === "DELETE_TOKEN") {
+						store.token = pm.type === "SAVE_TOKEN" ? { token: pm.token, expiresAt: pm.expiresAt } : null;
+						// code.js acknowledges every write; tests can hold the acknowledgement back (store.holdAcks)
+						const ack = () => win.onmessage({ data: { pluginMessage: { type: pm.type === "SAVE_TOKEN" ? "TOKEN_SAVED" : "TOKEN_DELETED", success: true } } });
+						if (store.holdAcks) store.pendingAcks.push(ack);
+						else addTimer(ack, 1);
+					} else if (pm.type === "GET_TOKEN")
 					addTimer(() => win.onmessage({ data: { pluginMessage: { type: "TOKEN_CURRENT", token: store.token ? store.token.token : null, expiresAt: store.token ? store.token.expiresAt : 0 } } }), 1);
 			},
 		},

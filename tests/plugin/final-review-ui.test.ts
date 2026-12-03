@@ -49,8 +49,11 @@ describe("same file in two plugin windows (O3)", () => {
 		expect(env.elements["connections-panel-list"].innerHTML).toContain("Bu dosya başka bir pencerede de açık");
 		expect(env.elements["connections-panel"].style.display).toBe("block");
 		expect(env.elements["status-state"].textContent).not.toMatch(/no server|wrong server/);
-		// the other window goes away: the next connection stays up 10+ s
-		env.advance(40000);
+		// the other window goes away: the next connection stays up 10+ s.
+		// Two short-lived drops so far: the retry waits 2000 ms (Math.random pinned, jitter 1.0), 1900 ms are over.
+		expect(env.run("__shortLived[5454]")).toBe(2);
+		expect(env.openSockets().some((c: any) => c.port === 5454)).toBe(false);
+		env.advance(500);
 		expect(env.openSockets().some((c: any) => c.port === 5454)).toBe(true);
 		env.advance(12000);
 		expect(env.elements["connections-panel-list"].innerHTML).not.toContain("başka bir pencerede");
