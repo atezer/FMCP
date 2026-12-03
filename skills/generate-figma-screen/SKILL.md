@@ -552,6 +552,7 @@ Dinamik içerik barındıran her öğe için uygun loading pattern'ını belirle
 
 ```js
 // figma_instantiate_component aracını kullan veya figma_execute içinde:
+await figma.loadAllPagesAsync(); // figma.root araması için zorunlu (dynamic-page)
 const component = figma.root.findOne(
   n => n.type === "COMPONENT" && n.name === "Button"
 );

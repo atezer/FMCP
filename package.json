@@ -1,6 +1,6 @@
 {
 	"name": "@atezer/figma-mcp-bridge",
-	"version": "1.10.1",
+	"version": "1.10.2",
 	"description": "F-MCP ATezer: MCP server and Figma plugin bridge for Claude/Cursor. No REST token required.",
 	"type": "module",
 	"main": "dist/local-plugin-only.js",
@@ -14,6 +14,7 @@
 		"dist/local-plugin-only.d.ts",
 		"dist/local-plugin-only.d.ts.map",
 		"dist/core",
+		"dist/tools",
 		"f-mcp-plugin",
 		"skills",
 		"commands",
@@ -72,7 +73,7 @@
 		"pino": "^9.5.0",
 		"pino-pretty": "^13.0.0",
 		"ws": "^8.19.0",
-		"zod": "^3.25.76"
+		"zod": "^4.6.7"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.2.5",

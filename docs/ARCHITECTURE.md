@@ -9,7 +9,7 @@
         │  MCP over stdio
         ▼
  MCP server ─ dist/local-plugin-only.js  (src/local-plugin-only.ts)
-        │  63 figma_* tools · response guard · 60 s read cache · audit log
+        │  72 figma_* tools · response guard · 60 s read cache · audit log
         │
         │  PluginBridgeServer (src/core/plugin-bridge-server.ts)
         │  HTTP + WebSocket on 127.0.0.1:5454 (→ 5455…5470 if busy)

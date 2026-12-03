@@ -34,16 +34,61 @@ export function hexToRgbLiteral(hex) {
     const ch = (i) => +(parseInt(h.slice(i, i + 2), 16) / 255).toFixed(4);
     return `{ r: ${ch(0)}, g: ${ch(2)}, b: ${ch(4)} }`;
 }
-/** Normalize a variable value for parity comparison. Aliases become `alias:<id>`. */
+function alphaSuffix(a) {
+    return Math.min(255, Math.max(0, Math.round(a * 255)))
+        .toString(16)
+        .padStart(2, "0");
+}
+function stableJson(value) {
+    if (value === null || typeof value !== "object")
+        return JSON.stringify(value);
+    if (Array.isArray(value))
+        return `[${value.map(stableJson).join(",")}]`;
+    const o = value;
+    return `{${Object.keys(o)
+        .sort()
+        .map((k) => `${JSON.stringify(k)}:${stableJson(o[k])}`)
+        .join(",")}}`;
+}
+/**
+ * Normalize a variable value for parity comparison. Aliases become `alias:<id>`.
+ * Colors with alpha < 1 get an `aa` suffix (#rrggbbaa); composed colors ({color, opacity})
+ * are folded into one color; motion easing becomes `easing:<TYPE>[(params)]`; any other
+ * object becomes stable JSON (never "[object Object]").
+ */
 export function normalizeTokenValue(value, _resolvedType) {
     if (value === undefined || value === null)
         return "";
-    if (typeof value === "object" &&
-        value.type === "VARIABLE_ALIAS") {
-        return `alias:${String(value.id ?? "")}`;
+    if (typeof value === "object") {
+        const o = value;
+        if (o.type === "VARIABLE_ALIAS")
+            return `alias:${String(o.id ?? "")}`;
+        if ("r" in o) {
+            const hex = rgbaToHex(value);
+            const a = typeof o.a === "number" ? o.a : 1;
+            return a < 1 ? hex + alphaSuffix(a) : hex;
+        }
+        if ("color" in o && "opacity" in o) {
+            const c = o.color;
+            if (c &&
+                typeof c === "object" &&
+                "r" in c &&
+                typeof o.opacity === "number") {
+                const base = typeof c.a === "number" ? c.a : 1;
+                const a = base * o.opacity;
+                const hex = rgbaToHex(c);
+                return a < 1 ? hex + alphaSuffix(a) : hex;
+            }
+            return `composed(color=${normalizeTokenValue(o.color)},opacity=${normalizeTokenValue(o.opacity)})`;
+        }
+        if (typeof o.type === "string" && /^[A-Z_]+$/.test(o.type)) {
+            const params = o.easingFunctionCubicBezier ?? o.easingFunctionSpring;
+            return params
+                ? `easing:${o.type}(${stableJson(params)})`
+                : `easing:${o.type}`;
+        }
+        return stableJson(value);
     }
-    if (typeof value === "object" && "r" in value)
-        return rgbaToHex(value);
     if (typeof value === "number")
         return String(value);
     if (typeof value === "boolean")

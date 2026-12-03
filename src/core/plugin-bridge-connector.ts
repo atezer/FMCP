@@ -137,7 +137,13 @@ export class PluginBridgeConnector {
 	async createVariable(
 		name: string,
 		collectionId: string,
-		resolvedType: "COLOR" | "FLOAT" | "STRING" | "BOOLEAN",
+		resolvedType:
+			| "COLOR"
+			| "FLOAT"
+			| "STRING"
+			| "BOOLEAN"
+			| "EASING"
+			| "TIMING",
 		options?: {
 			valuesByMode?: Record<string, unknown>;
 			description?: string;
@@ -271,7 +277,15 @@ export class PluginBridgeConnector {
 
 	async batchExportNodes(params: {
 		nodeIds: string[];
-		format?: "PNG" | "SVG" | "JPG" | "PDF";
+		format?:
+			| "PNG"
+			| "SVG"
+			| "JPG"
+			| "PDF"
+			| "SVG_STRING"
+			| "MP4"
+			| "GIF"
+			| "WEBM";
 		scale?: number;
 		svgOutlineText?: boolean;
 		svgIncludeId?: boolean;
@@ -282,6 +296,7 @@ export class PluginBridgeConnector {
 			name?: string;
 			format?: string;
 			base64?: string;
+			svg?: string;
 			byteLength?: number;
 			error?: string;
 		}>;
@@ -648,7 +663,13 @@ export class PluginBridgeConnector {
 		items: Array<{
 			collectionId: string;
 			name: string;
-			resolvedType: "COLOR" | "FLOAT" | "STRING" | "BOOLEAN";
+			resolvedType:
+				| "COLOR"
+				| "FLOAT"
+				| "STRING"
+				| "BOOLEAN"
+				| "EASING"
+				| "TIMING";
 			value?: unknown;
 			modeId?: string;
 			valuesByMode?: Record<string, unknown>;
@@ -730,6 +751,46 @@ export class PluginBridgeConnector {
 				name: (res?.name as string) ?? "",
 			}
 		);
+	}
+
+	// ── Read-everything messages (read-only; see src/tools/read-everything.ts) ──
+	// Server-side timeout = the plugin UI timeout + margin, so the plugin's own
+	// { timedOut:true } reply (UI timeout) always arrives before the bridge gives up.
+
+	async getNodeJson(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getNodeJson", params, this.fileKey, 150000);
+	}
+
+	async getImageBytes(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getImageBytes", params, this.fileKey, 90000);
+	}
+
+	async getSelection(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getSelection", params, this.fileKey, 30000);
+	}
+
+	async getAnnotations(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getAnnotations", params, this.fileKey, 90000);
+	}
+
+	async getDevResources(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getDevResources", params, this.fileKey, 60000);
+	}
+
+	async getMeasurements(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getMeasurements", params, this.fileKey, 60000);
+	}
+
+	async getTextSegments(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getTextSegments", params, this.fileKey, 60000);
+	}
+
+	async getPluginData(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getPluginData", params, this.fileKey, 60000);
+	}
+
+	async getReactions(params: Record<string, unknown>): Promise<unknown> {
+		return this.bridge.request("getReactions", params, this.fileKey, 90000);
 	}
 
 	async dispose(): Promise<void> {

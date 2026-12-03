@@ -1,7 +1,7 @@
 {
   "name": "figma-mcp-bridge",
-  "version": "1.10.1",
-  "description": "Figma tasarım verilerini 63 MCP aracı ile AI asistanlarına açar. 29 uzman skill, 10 komut. REST API token gerektirmez, Zero Trust mimarisi.",
+  "version": "1.10.2",
+  "description": "Figma tasarım verilerini 72 MCP aracı ile AI asistanlarına açar. 29 uzman skill, 10 komut. REST API token gerektirmez, Zero Trust mimarisi.",
   "author": {
     "name": "Abdussamed Tezer",
     "url": "https://github.com/atezer"

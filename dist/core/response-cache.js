@@ -18,6 +18,18 @@ export class ResponseCache {
         }
         return entry.data;
     }
+    /** Like get(), but also reports how old the entry is (for `_cache.ageMs`). */
+    getWithAge(key, ttlMs) {
+        const entry = this.store.get(key);
+        if (!entry)
+            return null;
+        const ageMs = Date.now() - entry.timestamp;
+        if (ageMs > ttlMs) {
+            this.store.delete(key);
+            return null;
+        }
+        return { data: entry.data, ageMs };
+    }
     /** Store a value in cache. Evicts oldest entry if at capacity. */
     set(key, data) {
         if (this.store.size >= MAX_ENTRIES && !this.store.has(key)) {

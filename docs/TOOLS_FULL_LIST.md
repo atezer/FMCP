@@ -32,6 +32,7 @@ Config’te **`dist/local-plugin-only.js`** kullanıldığında aşağıdaki ara
 | `figma_execute` | Figma Plugin API ile doğrudan JS çalıştır |
 | `figma_export_nodes` | Batch SVG/PNG/JPG/PDF export (1-50 node, scale 0.5-4, base64). Token gerektirmez |
 | `figma_extract_contract` | Component Set → tam design contract JSON spec: props (boolean-like variant + state normalizasyonu), anatomy (token bindings → CSS), variant overrides (default'a karşı token diff), resolved tokens (mode + alias chain), base specs, WCAG kontrast çiftleri. nodeId verilmezse aktif seçim |
+| `figma_get_annotations` | Node'daki tasarımcı annotation'ları (label, properties, kategori); deep:true alt düğümleri de tarar |
 | `figma_get_code_connect` | Code Connect hint'leri (documentationLinks + componentKey) — v1.9.8+ |
 | `figma_get_component` | Belirli bir node’un metadata’sı |
 | `figma_get_component_for_development` | Component metadata + base64 screenshot (tek çağrı) |
@@ -39,12 +40,20 @@ Config’te **`dist/local-plugin-only.js`** kullanıldığında aşağıdaki ara
 | `figma_get_console_logs` | Plugin console log’larını getir (limit parametresi) |
 | `figma_get_design_context` | Belirli node veya dosya için yapı + metin (TEXT `characters`); get_design_context tarzı isteklerde **token tasarruflu**, Figma token/screenshot yok |
 | `figma_get_design_system_summary` | Hızlı genel bakış (koleksiyonlar, bileşen sayıları); varsayılan currentPageOnly (büyük dosyada timeout önlemi) |
+| `figma_get_dev_resources` | Node'a bağlı Dev Mode kaynakları (kod/bilet/doküman bağlantıları) |
 | `figma_get_file_data` | Dosya hiyerarşisi, sayfalar, katmanlar (depth / verbosity) |
+| `figma_get_image_bytes` | Görsel dolgunun özgün baytları (imageHash ya da nodeId); varsayılan dosyaya yazar, inline yalnız küçük görseller |
 | `figma_get_library_variables` | Team library variable'larını HEDEF dosyadan listele — import key + resolvedType + koleksiyon (library dosyası açık olmasa da çalışır) |
+| `figma_get_measurements` | Sayfadaki ölçü çizgileri (measurements): başlangıç/bitiş düğümü, offset, serbest metin |
+| `figma_get_node_json` | Node'un eksiksiz REST-eşdeğeri JSON'u (token'sız); büyükse _page, tamamı için output:'file' |
+| `figma_get_plugin_data` | Node'daki plugin verisi (bu eklentinin kimliği) ve adı verilen paylaşılan namespace'ler |
 | `figma_get_prototype_connections` | Node altındaki veya tüm sayfadaki prototip reaction'larını oku (read-only audit; flowStartingPoints dahil) |
+| `figma_get_reactions` | Node ya da sayfanın tam prototip reaction'ları (trigger, action, geçiş); deep ve flowStartingPoints |
 | `figma_get_rest_token_status` | Token durumu + rate limit bilgisi + düşük limit uyarısı |
+| `figma_get_selection` | Anlık seçim (id, ad, tip, boyut, yol), sayfa, viewport ve sayfa listesi |
 | `figma_get_status` | Plugin bağlantısını kontrol et |
 | `figma_get_styles` | Paint, Text, Effect stilleri |
+| `figma_get_text_segments` | TEXT node'un stil parçaları (font, boyut, dolgu, bağlantı, liste, değişken bağları) |
 | `figma_get_token_browser` | Değişken + stiller hiyerarşik tarama (Token Browser) |
 | `figma_get_variables` | Tüm değişken koleksiyonları |
 | `figma_import_style` | Team library stilini key ile hedef dosyaya import et (text/paint/effect) |
@@ -57,7 +66,7 @@ Config’te **`dist/local-plugin-only.js`** kullanıldığında aşağıdaki ara
 | `figma_rest_api` | Direkt REST API çağrısı (export, comments, versions). Otomatik cevap kırpma (200KB üstü), 429 retry |
 | `figma_scan_ds_compliance` | Ekranı DS uyumu açısından tara — hardcoded değer örnekleri + primitive-token fallback listesi (read-only) |
 | `figma_search_assets` | Takım kütüphanesi variable collection arama (plugin teamLibrary API) |
-| `figma_search_components` | İsimle bileşen arama; varsayılan currentPageOnly (büyük dosyada timeout önlemi); çıktıda **`key`** (`componentKey`) — `figma_instantiate_component` ile uyum |
+| `figma_search_components` | İsimle bileşen arama; varsayılan currentPageOnly (büyük dosyada timeout önlemi); `fresh:true` ile (currentPageOnly:false) tüm dosya bileşen listesinin 60 sn önbelleği atlanır; çıktıda **`key`** (`componentKey`) — `figma_instantiate_component` ile uyum |
 | `figma_set_description` | Component/set/style node’a description (markdown destekli) |
 | `figma_set_flow_starting_point` | Sayfada prototip flow başlangıç noktası tanımla (isim + node) |
 | `figma_set_instance_properties` | Instance özelliklerini değiştir (TEXT, BOOLEAN, VARIANT) |
@@ -70,7 +79,7 @@ Config’te **`dist/local-plugin-only.js`** kullanıldığında aşağıdaki ara
 | `figma_validate_screen` | Ekranın DS disiplin skorunu hesapla (0-100): instance/token-binding/auto-layout coverage + ihlal listesi (read-only) |
 | `figma_watch_console` | Yeni console log’ları timeout’a kadar stream et |
 
-**Toplam: 63 araç.** (Plugin-only `registerTool` ile uyumlu.)
+**Toplam: 72 araç.** (Plugin-only `registerTool` ile uyumlu.)
 Claude’un gördüğü liste bu sayıdan azsa, [TROUBLESHOOTING.md](TROUBLESHOOTING.md) içindeki “Yeni araçlar entegre değil” bölümüne bakın.
 
 **Design context / token tasarrufu:** Kullanıcı "bu frame'deki metin", "node 12:345 için context" veya Figma'nın `get_design_context` benzeri bir istekte bulunursa, **`figma_get_design_context`** (veya `figma_get_file_data` ile `verbosity: standard`/`full`) kullanın. Yapı + metin **Figma token tüketmeden** ve **düşük context token** ile alınır; screenshot dahil edilmez.

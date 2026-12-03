@@ -311,6 +311,36 @@ export class PluginBridgeConnector {
             name: res?.name ?? "",
         });
     }
+    // ── Read-everything messages (read-only; see src/tools/read-everything.ts) ──
+    // Server-side timeout = the plugin UI timeout + margin, so the plugin's own
+    // { timedOut:true } reply (UI timeout) always arrives before the bridge gives up.
+    async getNodeJson(params) {
+        return this.bridge.request("getNodeJson", params, this.fileKey, 150000);
+    }
+    async getImageBytes(params) {
+        return this.bridge.request("getImageBytes", params, this.fileKey, 90000);
+    }
+    async getSelection(params) {
+        return this.bridge.request("getSelection", params, this.fileKey, 30000);
+    }
+    async getAnnotations(params) {
+        return this.bridge.request("getAnnotations", params, this.fileKey, 90000);
+    }
+    async getDevResources(params) {
+        return this.bridge.request("getDevResources", params, this.fileKey, 60000);
+    }
+    async getMeasurements(params) {
+        return this.bridge.request("getMeasurements", params, this.fileKey, 60000);
+    }
+    async getTextSegments(params) {
+        return this.bridge.request("getTextSegments", params, this.fileKey, 60000);
+    }
+    async getPluginData(params) {
+        return this.bridge.request("getPluginData", params, this.fileKey, 60000);
+    }
+    async getReactions(params) {
+        return this.bridge.request("getReactions", params, this.fileKey, 90000);
+    }
     async dispose() {
         logger.info("Plugin bridge connector disposed");
     }

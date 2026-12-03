@@ -22,7 +22,10 @@ export interface FigmaFontName {
     style: string;
 }
 export interface FigmaVariableMode {
-    id: string;
+    /** Mode id as the Plugin API names it. */
+    modeId?: string;
+    /** Tolerated alias of modeId (older server types). */
+    id?: string;
     name: string;
 }
 export interface FigmaVariable {

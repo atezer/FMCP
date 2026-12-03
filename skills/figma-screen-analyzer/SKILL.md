@@ -98,15 +98,15 @@ allNodes.forEach(n => {
 });
 
 const uniqueComponents = new Map();
-instances.forEach(inst => {
-  const mc = inst.mainComponent;
+for (const inst of instances) {
+  const mc = await inst.getMainComponentAsync(); // sync mainComponent dynamic-page'de throw eder
   const key = mc?.key || mc?.id;
   const name = mc?.name || "Bilinmeyen";
   if (key) {
     if (!uniqueComponents.has(key)) uniqueComponents.set(key, { name, count: 0 });
     uniqueComponents.get(key).count++;
   }
-});
+}
 
 return {
   totalNodes: allNodes.length,

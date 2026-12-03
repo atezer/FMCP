@@ -68,7 +68,7 @@ Seçilen bulgu çözülene, **blocked** veya **needs-follow-up** raporlanana kad
    ```js
    const node = await figma.getNodeByIdAsync("<NODE_ID>");
    const comp = await figma.importComponentByKeyAsync("<COMPONENT_KEY>");
-   // veya local: figma.root.findOne(n => n.type === "COMPONENT" && n.name === "<NAME>");
+   // veya local (önce await figma.loadAllPagesAsync()): figma.root.findOne(n => n.type === "COMPONENT" && n.name === "<NAME>");
    const instance = comp.createInstance();
    instance.x = node.x; instance.y = node.y;
    instance.resize(node.width, node.height);

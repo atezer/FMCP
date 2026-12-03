@@ -16,7 +16,9 @@ const check = process.argv.includes("--check");
 const read = (p) => readFileSync(join(root, p), "utf8");
 
 const version = JSON.parse(read("package.json")).version;
-const tools = new Set(read("src/local-plugin-only.ts").match(/registerTool\(\s*"figma_[a-z_]+"/g)).size;
+// tool sources: the main file plus the tool modules under src/tools/
+const toolSources = ["src/local-plugin-only.ts", ...readdirSync(join(root, "src/tools")).filter((f) => f.endsWith(".ts")).map((f) => `src/tools/${f}`)];
+const tools = new Set(toolSources.flatMap((f) => read(f).match(/registerTool\(\s*"figma_[a-z_]+"/g) ?? [])).size;
 const skills = readdirSync(join(root, "skills"), { withFileTypes: true }).filter(
 	(d) => d.isDirectory() && existsSync(join(root, "skills", d.name, "SKILL.md")),
 ).length;

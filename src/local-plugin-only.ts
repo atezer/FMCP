@@ -40,6 +40,7 @@ import {
 	extractBlockingNodeIds,
 } from "./core/blocking-tracker.js";
 import { bootstrapInjector } from "./core/bootstrap-injector.js";
+import { registerReadEverythingTools } from "./tools/read-everything.js";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -47,6 +48,58 @@ import { resolveDevice, DEVICE_PRESETS } from "./core/device-presets.js";
 import { closeAuditLog } from "./core/audit-log.js";
 import { FMCP_VERSION } from "./core/version.js";
 import { ResponseCache } from "./core/response-cache.js";
+import { buildStatusReport } from "./core/status-report.js";
+import {
+	categorizeExecuteError,
+	getErrorHint,
+	guardExecuteEnvelope,
+	resolveExecuteTimeout,
+	runGeneratedCode,
+} from "./core/execute-helpers.js";
+import {
+	applyBindingErrors,
+	buildCreateFrameCode,
+	buildCreateRectangleCode,
+	buildCreateTextCode,
+} from "./core/create-code.js";
+import {
+	buildEasingObject,
+	buildExtraActionObject,
+	buildTriggerObject,
+	EXTRA_ACTIONS,
+} from "./core/prototype-schema.js";
+import {
+	BIND_PROPERTIES,
+	buildBindVariableCode,
+	buildEnumerateLibraryComponentsCode,
+	buildImportStyleCode,
+	buildScrollBehaviorCode,
+} from "./core/plugin-code.js";
+import {
+	makeCacheKey as buildCacheKey,
+	attachRoutedTo,
+} from "./core/routing.js";
+import {
+	allModeNames,
+	modeIdOf,
+	runComponentSearch,
+	exportFailureHint,
+	mapExportResults,
+	type ComponentScanCache,
+	type ComponentScanPayload,
+	resolveAliasValue,
+	buildLibraryVariablesCode,
+	dataOutputDir,
+	finalizePluginPayload,
+	firstModeSlice,
+	pickModeValue,
+	scopeOf,
+	summaryDecision,
+	VARIABLES_NOT_LOADED_HINT,
+	variablesLoaded,
+	withCacheMeta,
+	type DataOutput,
+} from "./core/data-access.js";
 import type {
 	RGBColor,
 	FigmaVariable,
@@ -99,6 +152,30 @@ function ensureScreenshotDir(): string {
 	}
 	return SCREENSHOT_DIR;
 }
+
+/**
+ * v1.10.2: output:"file" JSON dosyaları, screenshot klasörünün kardeşi `data/` altına
+ * (~/.fmcp/data/) yazılır. Klasörü data-access.writeDataFile oluşturur (0700).
+ */
+const DATA_DIR = dataOutputDir(SCREENSHOT_DIR);
+
+/** v1.10.2: büyük veri döndüren okuma araçlarının ortak opsiyonel parametreleri. */
+const DATA_OUTPUT_SCHEMA = {
+	output: z
+		.enum(["inline", "file"])
+		.optional()
+		.describe(
+			"inline (default): response guard applies (80 KB). file: the COMPLETE unguarded JSON is written to ~/.fmcp/data/ and only {filePath, sizeKB, summary} is returned. Retention: on each write, files in that folder older than 24 h are deleted and the folder is kept under 500 MB (oldest first); nothing outside it is touched.",
+		),
+	maxKB: z
+		.number()
+		.min(1)
+		.max(250)
+		.optional()
+		.describe(
+			"Inline response size limit in KB (default 80, max 250). Raise it to receive more in one response.",
+		),
+};
 
 /**
  * v1.9.5: Base64 image payload'u disk'e yaz, filePath döndür.
@@ -261,78 +338,6 @@ function normalizeForCompare(s: string): string {
 const PLUGIN_NOT_CONNECTED =
 	"F-MCP ATezer Bridge plugin not connected. Open Figma → Plugins → Development → F-MCP ATezer Bridge, wait for 'ready'.";
 
-/** Categorize figma_execute errors for actionable user feedback. */
-function categorizeExecuteError(
-	message: string,
-	durationMs: number,
-	timeoutMs: number,
-): string {
-	const msg = (message ?? "").toLowerCase();
-	if (msg.includes("execution_state_unknown")) return "STATE_UNKNOWN";
-	if (msg.includes("birden fazla figma dosyası bağlı"))
-		return "TARGET_REQUIRED";
-	if (
-		msg.includes("timed out") ||
-		msg.includes("timeout") ||
-		durationMs >= timeoutMs * 0.9
-	)
-		return "TIMEOUT";
-	if (
-		msg.includes("syntax error") ||
-		msg.includes("unexpected token") ||
-		msg.includes("unexpected identifier")
-	)
-		return "SYNTAX";
-	if (
-		msg.includes("not connected") ||
-		msg.includes("plugin bridge") ||
-		msg.includes("websocket") ||
-		msg.includes("bridge active")
-	)
-		return "CONNECTION";
-	if (
-		msg.includes("serialization") ||
-		msg.includes("could not be serialized") ||
-		msg.includes("circular")
-	)
-		return "SERIALIZATION";
-	if (
-		msg.includes("font") &&
-		(msg.includes("not loaded") || msg.includes("loadfontasync"))
-	)
-		return "FONT_NOT_LOADED";
-	if (
-		msg.includes("cannot read") ||
-		msg.includes("is not a function") ||
-		msg.includes("undefined")
-	)
-		return "RUNTIME";
-	return "RUNTIME";
-}
-
-function getErrorHint(category: string): string {
-	switch (category) {
-		case "TIMEOUT":
-			return "Islem cok uzun surdu. Kod Figma'da hala calisiyor olabilir — tekrar calistirmadan once sonucu oku (kopya olusmasin). Sonra timeout parametresini artir (max 30000ms) veya islemi daha kucuk parcalara bol.";
-		case "STATE_UNKNOWN":
-			return "Baglanti yanit gelmeden koptu; degisiklik uygulanmis olabilir. Kodu tekrar calistirmadan once ilgili node'lari okuyup durumu dogrula.";
-		case "TARGET_REQUIRED":
-			return "Birden fazla dosya bagli. figma_list_connected_files ile dosyalari gor, cagriyi fileKey ile tekrarla.";
-		case "SYNTAX":
-			return "JavaScript syntax hatasi. Kaçis karakterleri, eksik parantez veya reserved word kontrol et.";
-		case "CONNECTION":
-			return "Plugin bagli degil. Figma'da F-MCP ATezer Bridge plugin'ini ac ve 'Bridge active' gosterdigini dogrula.";
-		case "SERIALIZATION":
-			return "Sonuc JSON serialize edilemedi. Figma node objesi degil, plain object don: { id: node.id, name: node.name }";
-		case "FONT_NOT_LOADED":
-			return "Font yuklenmemis. Kodun basina await figma.loadFontAsync({family, style}) ekle.";
-		case "RUNTIME":
-			return "Kod calisma hatasi. Yaygin: yanlis sayfa (setCurrentPageAsync eksik), null node, undefined property.";
-		default:
-			return "Hata mesajini kontrol et.";
-	}
-}
-
 // analyzeCodeForWarnings + CodeWarning type moved to ./core/code-warnings.ts (v1.8.1)
 // Imported at the top of this file — this comment marks where the helper used to live.
 
@@ -415,7 +420,8 @@ export async function main() {
 	const bridge = new PluginBridgeServer(port, { auditLogPath });
 	// The documented FIGMA_REST_TOKEN env var (see /setup-rest-token) was never read — seed it here
 	const envRestToken = process.env.FIGMA_REST_TOKEN?.trim();
-	if (envRestToken) bridge.setFigmaRestToken(envRestToken);
+	if (envRestToken)
+		bridge.setFigmaRestToken(envRestToken, "env:FIGMA_REST_TOKEN");
 	bridge.start();
 
 	const cache = new ResponseCache();
@@ -424,18 +430,27 @@ export async function main() {
 		cache.invalidate();
 	}
 
+	// v1.10.2: any change in the connected client set (connect / ready / disconnect)
+	// can change which file a target-less call is routed to → drop cached reads.
+	bridge.onClientsChanged(() => cache.invalidate());
+
 	/**
-	 * Build a stable cache key from tool name + params. Sort keys for determinism.
-	 * fileKey is included to avoid cross-file leakage in multi-file sessions.
+	 * Cache key + routing info for a read. The key contains the file the request is
+	 * actually routed to (fileKey ?? clientId), not just the caller-supplied fileKey.
 	 */
-	function makeCacheKey(
+	function routedCache(
 		toolName: string,
 		params: Record<string, unknown>,
-	): string {
-		const sortedEntries = Object.entries(params)
-			.filter(([_, v]) => v !== undefined)
-			.sort(([a], [b]) => a.localeCompare(b));
-		return `${toolName}::${JSON.stringify(sortedEntries)}`;
+		resolvedKey: string | undefined,
+	) {
+		const routed = bridge.resolveRoutedClient(resolvedKey);
+		const decorate = <T>(payload: T): T =>
+			attachRoutedTo(payload, {
+				explicitTarget: !!resolvedKey,
+				connectedFileKeys: bridge.listConnectedFiles().map((f) => f.fileKey),
+				routed,
+			});
+		return { key: buildCacheKey(toolName, params, routed), decorate };
 	}
 
 	/**
@@ -447,7 +462,18 @@ export async function main() {
 	function toolResult(
 		data: unknown,
 		toolName: string,
-		opts?: { skipGuard?: boolean; debug?: boolean },
+		opts?: {
+			skipGuard?: boolean;
+			debug?: boolean;
+			/** v1.10.2: "file" writes the complete payload to ~/.fmcp/data/ instead of returning it. */
+			output?: DataOutput;
+			/** v1.10.2: inline size limit in KB (default 80, max 250). */
+			maxKB?: number;
+			/** Applied to the final payload (e.g. routing info). */
+			decorate?: <T>(p: T) => T;
+			/** Short label (e.g. fileKey) used in the data file name; sanitized. */
+			fileHint?: string;
+		},
 	): { content: Array<{ type: "text"; text: string }> } {
 		let payload: unknown;
 		if (data === undefined || data === null) {
@@ -455,7 +481,14 @@ export async function main() {
 		} else if (opts?.skipGuard) {
 			payload = data;
 		} else {
-			payload = guardPluginPayload(data, toolName, opts?.debug);
+			payload = finalizePluginPayload(data, toolName, {
+				debug: opts?.debug,
+				output: opts?.output,
+				maxKB: opts?.maxKB,
+				dataDir: DATA_DIR,
+				hint: opts?.fileHint,
+			});
+			if (opts?.decorate) payload = opts.decorate(payload);
 		}
 		const text =
 			typeof payload === "string" ? payload : JSON.stringify(payload);
@@ -519,7 +552,7 @@ export async function main() {
 		"figma_get_file_data",
 		{
 			description:
-				"Get file structure and document tree from the open Figma file. No REST API or token. Use fileKey or figmaUrl to target a specific file when multiple plugins are connected. Defaults to depth=1, verbosity='summary'. Cached 60s per session.",
+				"Get file structure and document tree from the open Figma file. No REST API or token. Use fileKey or figmaUrl to target a specific file when multiple plugins are connected. Defaults to depth=1, verbosity='summary'. Cached 60s (fresh:true skips; hits carry _cache). Large: output:'file' or maxKB (<=250).",
 			inputSchema: {
 				figmaUrl: z
 					.string()
@@ -547,6 +580,13 @@ export async function main() {
 					.boolean()
 					.optional()
 					.describe("Bypass cache and include _responseGuard fields."),
+				fresh: z
+					.boolean()
+					.optional()
+					.describe(
+						"Skip the 60s cache and read from Figma now (use after manual edits). Cached responses carry _cache:{hit,ageMs}.",
+					),
+				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -561,6 +601,9 @@ export async function main() {
 			includeCodeReady,
 			outputHint,
 			debug,
+			fresh,
+			output,
+			maxKB,
 		}) => {
 			try {
 				const resolvedKey = resolveFileKey(figmaUrl, fileKey);
@@ -586,22 +629,40 @@ export async function main() {
 						: undefined;
 
 				// Cache stores the GUARDED payload so cache hits stay size-safe (v1.9.16)
-				const cacheK = makeCacheKey("figma_get_file_data", {
+				const { key: cacheK, decorate } = routedCache(
+					"figma_get_file_data",
+					{ resolvedKey, depth, verbosity, opts },
 					resolvedKey,
-					depth,
-					verbosity,
-					opts,
-				});
-				const cached = debug ? null : cache.get(cacheK, 60_000);
-				if (cached)
-					return toolResult(cached, "figma_get_file_data", { skipGuard: true });
+				);
+				// v1.10.2: output/maxKB change the payload → never served from / stored in the 60s cache
+				const customOutput = output !== undefined || maxKB !== undefined;
+				const hit =
+					debug || fresh || customOutput
+						? null
+						: cache.getWithAge(cacheK, 60_000);
+				if (hit)
+					return toolResult(
+						withCacheMeta(decorate(hit.data), hit.ageMs),
+						"figma_get_file_data",
+						{ skipGuard: true },
+					);
 				const data = await conn.getDocumentStructure(depth, verbosity, opts);
 				if (data === undefined || data === null)
 					return toolResult(data, "figma_get_file_data");
+				if (customOutput)
+					return toolResult(data, "figma_get_file_data", {
+						debug,
+						output,
+						maxKB,
+						decorate,
+						fileHint: resolvedKey,
+					});
 				const guarded = guardPluginPayload(data, "figma_get_file_data", debug);
 				if (!debug) cache.set(cacheK, guarded);
 
-				return toolResult(guarded, "figma_get_file_data", { skipGuard: true });
+				return toolResult(decorate(guarded), "figma_get_file_data", {
+					skipGuard: true,
+				});
 			} catch (err) {
 				const msg = err instanceof Error ? err.message : String(err);
 				return {
@@ -624,7 +685,7 @@ export async function main() {
 		"figma_get_design_context",
 		{
 			description:
-				"Design context for a node or whole file: structure + text, layout/visual/typography. Defaults to depth=1, verbosity='summary' for context safety. Pass depth/verbosity explicitly for deeper data. Cached 60s per session.",
+				"Design context for a node or whole file: structure + text, layout/visual/typography. Defaults to depth=1, verbosity='summary' for context safety. Pass depth/verbosity explicitly for deeper data. Cached 60s per session (fresh:true skips; cached replies carry _cache). Large result: output:'file' or maxKB (<=250); pruned children keep their ids in _childrenTruncated.",
 			inputSchema: {
 				figmaUrl: z
 					.string()
@@ -662,6 +723,13 @@ export async function main() {
 					.boolean()
 					.optional()
 					.describe("Bypass cache and include _responseGuard/_metrics fields."),
+				fresh: z
+					.boolean()
+					.optional()
+					.describe(
+						"Skip the 60s cache and read from Figma now (use after manual edits). Cached responses carry _cache:{hit,ageMs}.",
+					),
+				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -678,6 +746,9 @@ export async function main() {
 			includeCodeReady,
 			outputHint,
 			debug,
+			fresh,
+			output,
+			maxKB,
 		}) => {
 			try {
 				const { fileKey: resolvedKey, nodeId: resolvedNodeId } =
@@ -717,23 +788,37 @@ export async function main() {
 				const effectiveNodeId = resolvedNodeId ?? nodeId?.trim();
 
 				// Cache lookup (60s TTL) — bypassed when debug=true
-				const cacheK = makeCacheKey("figma_get_design_context", {
+				const { key: cacheK, decorate } = routedCache(
+					"figma_get_design_context",
+					{ resolvedKey, effectiveNodeId, depth, verbosity, opts },
 					resolvedKey,
-					effectiveNodeId,
-					depth,
-					verbosity,
-					opts,
-				});
-				const cached = debug ? null : cache.get(cacheK, 60_000);
-				if (cached)
-					return toolResult(cached, "figma_get_design_context", {
-						skipGuard: true,
-					});
+				);
+				const customOutput = output !== undefined || maxKB !== undefined;
+				const hit =
+					debug || fresh || customOutput
+						? null
+						: cache.getWithAge(cacheK, 60_000);
+				if (hit)
+					return toolResult(
+						withCacheMeta(decorate(hit.data), hit.ageMs),
+						"figma_get_design_context",
+						{ skipGuard: true },
+					);
 				const data = effectiveNodeId
 					? await conn.getNodeContext(effectiveNodeId, depth, verbosity, opts)
 					: await conn.getDocumentStructure(depth, verbosity, opts);
 				if (data === undefined || data === null)
 					return toolResult(data, "figma_get_design_context");
+				if (customOutput)
+					return toolResult(data, "figma_get_design_context", {
+						debug,
+						output,
+						maxKB,
+						decorate,
+						fileHint: effectiveNodeId
+							? `${resolvedKey ?? "file"}-${effectiveNodeId}`
+							: resolvedKey,
+					});
 				const guarded = guardPluginPayload(
 					data,
 					"figma_get_design_context",
@@ -741,7 +826,7 @@ export async function main() {
 				);
 				if (!debug) cache.set(cacheK, guarded);
 
-				return toolResult(guarded, "figma_get_design_context", {
+				return toolResult(decorate(guarded), "figma_get_design_context", {
 					skipGuard: true,
 				});
 			} catch (err) {
@@ -944,7 +1029,26 @@ export async function main() {
 					.optional()
 					.describe("Target a specific connected file."),
 				code: z.string(),
-				timeout: z.number().optional().default(15000),
+				timeout: z
+					.number()
+					.optional()
+					.describe(
+						"ms. Default 15000; 30000 when the code mutates the document or imports from a library. Accepted range 3000-30000 (values outside are clamped and the clamp is reported in _metrics.timeoutRequested).",
+					),
+				...DATA_OUTPUT_SCHEMA,
+				output: z
+					.enum(["inline", "file"])
+					.optional()
+					.describe(
+						"inline (default): the full result is returned, no size cut. file: the COMPLETE JSON is written to ~/.fmcp/data/ and only {filePath, sizeKB, summary} is returned (files older than 24 h are deleted on later writes; folder capped at 500 MB).",
+					),
+				maxKB: z
+					.number()
+					.positive()
+					.optional()
+					.describe(
+						"Optional. By default the result is returned in full at any size (no server-side cut). Pass maxKB only to CUT the result to that many KB; it never returns more. For the complete result of a large read use output:'file'.",
+					),
 			},
 			annotations: { destructiveHint: true },
 		},
@@ -954,11 +1058,15 @@ export async function main() {
 				fileKey,
 				code,
 				timeout,
+				output,
+				maxKB,
 			}: {
 				figmaUrl?: string;
 				fileKey?: string;
 				code: string;
-				timeout: number;
+				timeout?: number;
+				output?: DataOutput;
+				maxKB?: number;
 			}) => {
 				if (code.length > 50000) {
 					return {
@@ -976,10 +1084,16 @@ export async function main() {
 						isError: true,
 					};
 				}
-				const clampedTimeout = Math.max(
-					3000,
-					Math.min(timeout ?? 15000, 30000),
-				);
+				const timeoutInfo = resolveExecuteTimeout(code, timeout);
+				const clampedTimeout = timeoutInfo.timeoutMs;
+				// v1.10.2: clamping is reported, not silent
+				const timeoutMetrics: Record<string, unknown> = {
+					timeoutMs: clampedTimeout,
+					...(timeoutInfo.clamped && {
+						timeoutRequested: timeoutInfo.requested,
+						timeoutClamped: true,
+					}),
+				};
 				invalidateCache();
 
 				// v1.9.7 Katman 3: BLOCKING suppression prevention — check before executing
@@ -1038,6 +1152,11 @@ export async function main() {
 				const combinedWarnings: string[] = [
 					...advisoryWarnings.map((w) => w.message),
 					...(budget.warnings ?? []),
+					...(timeoutInfo.clamped
+						? [
+								`timeout ${timeoutInfo.requested}ms istendi; izin verilen aralık 3000-30000ms, ${clampedTimeout}ms kullanıldı.`,
+							]
+						: []),
 				];
 				const warningsField =
 					combinedWarnings.length > 0 ? { _warnings: combinedWarnings } : {};
@@ -1083,7 +1202,8 @@ export async function main() {
 										...dsViolations, // v1.8.1: SEVERE warnings FIRST, before anything else
 										...(result as Record<string, unknown>),
 										errorCategory: category,
-										_metrics: { durationMs, timeoutMs: clampedTimeout },
+										...(category === "TIMEOUT" && { mayStillBeRunning: true }),
+										_metrics: { durationMs, ...timeoutMetrics },
 										hint,
 										...warningsField,
 									}),
@@ -1193,7 +1313,7 @@ export async function main() {
 										...(result as Record<string, unknown>),
 										// warn mode: raw scan (with its "❌ fix it" hint) is summarized in _postExecuteViolations
 										...(!postScanBlockMode && { _postExecuteScan: undefined }),
-										_metrics: { durationMs, timeoutMs: clampedTimeout },
+										_metrics: { durationMs, ...timeoutMetrics },
 										...warningsField,
 										...(nextStep && { _nextStep: nextStep }),
 									}
@@ -1211,9 +1331,22 @@ export async function main() {
 					} catch {
 						enriched = result;
 					}
+					// v1.10.2: results up to the host limit (1000 KB) are returned as before;
+					// beyond it (or with maxKB) the flags stay on top and `_page` says how to get
+					// the rest; output:"file" always returns the complete result via a file.
 					return {
 						content: [
-							{ type: "text" as const, text: JSON.stringify(enriched) },
+							{
+								type: "text" as const,
+								text: JSON.stringify(
+									guardExecuteEnvelope(enriched, "figma_execute", {
+										maxKB,
+										output,
+										dataDir: DATA_DIR,
+										hint: fileKey,
+									}),
+								),
+							},
 						],
 					};
 				} catch (err) {
@@ -1240,7 +1373,8 @@ export async function main() {
 									success: false,
 									errorCategory: category,
 									error: msg,
-									_metrics: { durationMs, timeoutMs: clampedTimeout },
+									...(category === "TIMEOUT" && { mayStillBeRunning: true }),
+									_metrics: { durationMs, ...timeoutMetrics },
 									hint,
 									...warningsField,
 								}),
@@ -1399,6 +1533,7 @@ export async function main() {
 					.describe(
 						"Minimum acceptable score (0-100). Below this, the screen is considered non-compliant.",
 					),
+				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -1409,12 +1544,16 @@ export async function main() {
 				nodeId,
 				expectedDs,
 				minScore,
+				output,
+				maxKB,
 			}: {
 				figmaUrl?: string;
 				fileKey?: string;
 				nodeId: string;
 				expectedDs?: string;
 				minScore: number;
+				output?: DataOutput;
+				maxKB?: number;
 			}) => {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
 				const result = await conn.validateScreen({
@@ -1422,7 +1561,11 @@ export async function main() {
 					expectedDs,
 					minScore,
 				});
-				return toolResult(result, "figma_validate_screen");
+				return toolResult(result, "figma_validate_screen", {
+					output,
+					maxKB,
+					fileHint: fileKey,
+				});
 			},
 		),
 	);
@@ -1466,6 +1609,7 @@ export async function main() {
 					.string()
 					.optional()
 					.describe("Expected DS library name (e.g. '❖ My-DS')"),
+				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -1476,12 +1620,16 @@ export async function main() {
 				nodeId,
 				threshold,
 				expectedDs,
+				output,
+				maxKB,
 			}: {
 				figmaUrl?: string;
 				fileKey?: string;
 				nodeId: string;
 				threshold: number;
 				expectedDs?: string;
+				output?: DataOutput;
+				maxKB?: number;
 			}) => {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
 				const result = await conn.scanDsCompliance({
@@ -1489,7 +1637,11 @@ export async function main() {
 					threshold,
 					expectedDs,
 				});
-				return toolResult(result, "figma_scan_ds_compliance");
+				return toolResult(result, "figma_scan_ds_compliance", {
+					output,
+					maxKB,
+					fileHint: fileKey,
+				});
 			},
 		),
 	);
@@ -1742,7 +1894,7 @@ export async function main() {
 					.optional()
 					.describe("Target a specific connected file."),
 				nodeId: z.string(),
-				properties: z.record(z.union([z.string(), z.boolean()])),
+				properties: z.record(z.string(), z.union([z.string(), z.boolean()])),
 			},
 			annotations: { destructiveHint: true },
 		},
@@ -1815,8 +1967,15 @@ export async function main() {
 				...TARGET_FILE_SCHEMA,
 				name: z.string(),
 				collectionId: z.string(),
-				resolvedType: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]),
-				options: z.record(z.any()).optional(),
+				resolvedType: z.enum([
+					"COLOR",
+					"FLOAT",
+					"STRING",
+					"BOOLEAN",
+					"EASING",
+					"TIMING",
+				]),
+				options: z.record(z.string(), z.any()).optional(),
 			},
 			annotations: { destructiveHint: true },
 		},
@@ -1825,7 +1984,13 @@ export async function main() {
 				p: TargetFile & {
 					name: string;
 					collectionId: string;
-					resolvedType: "COLOR" | "FLOAT" | "STRING" | "BOOLEAN";
+					resolvedType:
+						| "COLOR"
+						| "FLOAT"
+						| "STRING"
+						| "BOOLEAN"
+						| "EASING"
+						| "TIMING";
 					options?: Record<string, unknown>;
 				},
 			) => {
@@ -1855,7 +2020,7 @@ export async function main() {
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				name: z.string(),
-				options: z.record(z.any()).optional(),
+				options: z.record(z.string(), z.any()).optional(),
 			},
 			annotations: { destructiveHint: true },
 		},
@@ -2045,6 +2210,29 @@ export async function main() {
 					conn.getLocalComponents({ currentPageOnly, limit }),
 				]);
 				const compData = (components as PluginComponentPayload)?.data;
+				// v1.10.2: "not loaded" is an error, never an empty-but-successful summary
+				if (!variablesLoaded(vars) || !compData) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: JSON.stringify({
+									success: false,
+									error: !variablesLoaded(vars)
+										? "Variables not loaded"
+										: "No component data",
+									variablesLoaded: variablesLoaded(vars),
+									componentsLoaded: !!compData,
+									scope: scopeOf(currentPageOnly),
+									hint: !variablesLoaded(vars)
+										? VARIABLES_NOT_LOADED_HINT
+										: "Bileşen verisi gelmedi; eklentinin bağlı olduğunu doğrulayıp tekrar deneyin.",
+								}),
+							},
+						],
+						isError: true,
+					};
+				}
 				const out = {
 					success: true,
 					source: "plugin",
@@ -2059,12 +2247,52 @@ export async function main() {
 					components: compData?.totalComponents ?? 0,
 					componentSets: compData?.totalComponentSets ?? 0,
 				};
+				// v1.10.2: a zero count on the current page says nothing about the file —
+				// count the whole file ourselves before a "blank file" verdict is allowed.
+				let allPages: { components: number; componentSets: number } | null =
+					null;
+				const emptyHere =
+					out.components === 0 &&
+					out.componentSets === 0 &&
+					out.variableCollections.length === 0;
+				if (currentPageOnly && emptyHere) {
+					try {
+						const all = (await conn.getLocalComponents({
+							currentPageOnly: false,
+							limit,
+						})) as PluginComponentPayload;
+						if (all?.data)
+							allPages = {
+								components: all.data.totalComponents ?? 0,
+								componentSets: all.data.totalComponentSets ?? 0,
+							};
+					} catch {
+						allPages = null;
+					}
+				}
+				const decision = summaryDecision(out, allPages);
 				// v1.9.7: _nextStep hint — blank file detection drives Claude to 4-option dialog
-				const nextStep = bootstrapInjector.injectNextStep(
-					"figma_get_design_system_summary",
-					out,
-				);
-				const enriched = nextStep ? { ...out, _nextStep: nextStep } : out;
+				const nextStep = decision.decisionInput
+					? bootstrapInjector.injectNextStep(
+							"figma_get_design_system_summary",
+							decision.decisionInput,
+						)
+					: "scope_check_incomplete — call figma_get_design_system_summary with currentPageOnly:false before treating the file as blank";
+				const extra: Record<string, unknown> = {
+					scope: scopeOf(currentPageOnly),
+					variablesLoaded: true,
+				};
+				if (compData.truncatedByLimit) extra.countsPartial = true;
+				if (decision.otherPages) {
+					extra.otherPages = decision.otherPages;
+					extra.hint =
+						"Bu sayfa boş ama dosyanın başka sayfalarında bileşen var; dosya boş değil. currentPageOnly:false ile tüm dosyayı sayın.";
+				}
+				const enriched = {
+					...out,
+					...extra,
+					...(nextStep ? { _nextStep: nextStep } : {}),
+				};
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(enriched) }],
 				};
@@ -2090,6 +2318,19 @@ export async function main() {
 				query: z.string().optional(),
 				currentPageOnly: z.boolean().optional().default(true),
 				limit: z.number().min(0).optional(),
+				offset: z
+					.number()
+					.min(0)
+					.optional()
+					.describe(
+						"Skip the first N matches (use next.offset from a truncated reply).",
+					),
+				fresh: z
+					.boolean()
+					.optional()
+					.describe(
+						"currentPageOnly:false: skip the 60s cache of the whole-file component list.",
+					),
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -2100,23 +2341,47 @@ export async function main() {
 				query,
 				currentPageOnly,
 				limit,
+				offset,
+				fresh,
 			}: {
 				figmaUrl?: string;
 				fileKey?: string;
 				query?: string;
 				currentPageOnly: boolean;
 				limit?: number;
+				offset?: number;
+				fresh?: boolean;
 			}) => {
-				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
-				// limit SONUÇ sayısıdır, tarama sınırı değil: query varken taramaya limit
-				// geçirilmez (aksi halde "ilk N component içinde ara" olur ve eşleşmeler kaçar).
-				const hasQuery = Boolean(query && query.trim());
-				const result = (await conn.getLocalComponents({
-					currentPageOnly,
-					limit: hasQuery ? undefined : limit,
-				})) as PluginComponentPayload;
-				const data = result?.data;
-				if (!data) {
+				const resolvedKey = resolveFileKey(figmaUrl, fileKey);
+				const conn = getConnector(bridge, resolvedKey);
+				// The whole-file list is stable until a mutation / client change (both clear the
+				// cache), so pages after the first come from memory. The current page is not
+				// cached: switching pages in Figma is not a mutation we see.
+				const { key: scanKey } = routedCache(
+					"figma_search_components_scan",
+					{ resolvedKey },
+					resolvedKey,
+				);
+				const scanCache: ComponentScanCache | undefined = currentPageOnly
+					? undefined
+					: {
+							get: () =>
+								fresh
+									? null
+									: ((cache.get(
+											scanKey,
+											60_000,
+										) as ComponentScanPayload | null) ?? null),
+							set: (v) => cache.set(scanKey, v),
+						};
+				// limit is a window over one stable server-side list, never a plugin scan limit
+				// (see runComponentSearch): the plugin always scans the whole scope.
+				const page = await runComponentSearch(
+					(o) => conn.getLocalComponents(o) as Promise<ComponentScanPayload>,
+					{ currentPageOnly, query, limit, offset },
+					scanCache,
+				);
+				if (!page) {
 					return {
 						content: [
 							{
@@ -2124,33 +2389,15 @@ export async function main() {
 								text: JSON.stringify({
 									success: false,
 									error: "No component data",
+									hint: "Bileşen verisi gelmedi; eklentinin bağlı olduğunu doğrulayıp tekrar deneyin.",
 								}),
 							},
 						],
+						isError: true,
 					};
 				}
-				let list = [...(data.components || []), ...(data.componentSets || [])];
-				if (hasQuery) {
-					const q = (query as string).trim().toLowerCase();
-					list = list.filter((c: FigmaComponent) =>
-						(c.name || "").toLowerCase().includes(q),
-					);
-				}
-				if (limit && limit > 0) list = list.slice(0, limit);
-				// Plugin nodeId alanıyla gönderir — id eşlemesinde her ikisi de desteklenir
-				const summary = list.map((c: FigmaComponent & { nodeId?: string }) => ({
-					id: c.id ?? c.nodeId,
-					name: c.name,
-					key: c.key,
-					type: c.type,
-				}));
 				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({ success: true, components: summary }),
-						},
-					],
+					content: [{ type: "text" as const, text: JSON.stringify(page) }],
 				};
 			},
 		),
@@ -2172,7 +2419,7 @@ export async function main() {
 						nodeId: z.string().optional(),
 						position: z.object({ x: z.number(), y: z.number() }).optional(),
 						parentId: z.string().optional(),
-						overrides: z.record(z.any()).optional(),
+						overrides: z.record(z.string(), z.any()).optional(),
 					})
 					.optional(),
 			},
@@ -2408,6 +2655,7 @@ export async function main() {
 					.string()
 					.optional()
 					.describe("Target a specific connected file."),
+				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -2419,6 +2667,8 @@ export async function main() {
 				jpegQuality,
 				figmaUrl,
 				fileKey,
+				output,
+				maxKB,
 			}: {
 				nodeId: string;
 				scale: number;
@@ -2426,6 +2676,8 @@ export async function main() {
 				jpegQuality: number;
 				figmaUrl?: string;
 				fileKey?: string;
+				output?: DataOutput;
+				maxKB?: number;
 			}) => {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
 				const result = await conn.captureScreenshot(nodeId, {
@@ -2433,7 +2685,11 @@ export async function main() {
 					format,
 					jpegQuality,
 				});
-				return toolResult(result, "figma_get_component_image");
+				return toolResult(result, "figma_get_component_image", {
+					output,
+					maxKB,
+					fileHint: fileKey,
+				});
 			},
 		),
 	);
@@ -2457,6 +2713,7 @@ export async function main() {
 					.optional()
 					.default(LEGACY_DEFAULTS ? "PNG" : "JPG"),
 				jpegQuality: z.number().min(30).max(100).optional().default(70),
+				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -2468,11 +2725,15 @@ export async function main() {
 				scale,
 				format,
 				jpegQuality,
+				output,
+				maxKB,
 			}: TargetFile & {
 				nodeId: string;
 				scale: number;
 				format: string;
 				jpegQuality: number;
+				output?: DataOutput;
+				maxKB?: number;
 			}) => {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
 				const [component, screenshot] = await Promise.all([
@@ -2486,7 +2747,11 @@ export async function main() {
 					component: comp,
 					image: screenshot?.image ?? screenshot?.data,
 				};
-				return toolResult(out, "figma_get_component_for_development");
+				return toolResult(out, "figma_get_component_for_development", {
+					output,
+					maxKB,
+					fileHint: fileKey,
+				});
 			},
 		),
 	);
@@ -2525,6 +2790,7 @@ export async function main() {
 					.describe(
 						"anchors.code.importPath template; {Name} → PascalCase component name. Default '@ds/components/{Name}'.",
 					),
+				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -2534,11 +2800,15 @@ export async function main() {
 				fileKey,
 				nodeId,
 				importPathTemplate,
+				output,
+				maxKB,
 			}: {
 				figmaUrl?: string;
 				fileKey?: string;
 				nodeId?: string;
 				importPathTemplate?: string;
+				output?: DataOutput;
+				maxKB?: number;
 			}) => {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
 
@@ -2624,6 +2894,7 @@ export async function main() {
 				return toolResult(
 					{ success: true, contract, report },
 					"figma_extract_contract",
+					{ output, maxKB, fileHint: fileKey },
 				);
 			},
 		),
@@ -2634,7 +2905,7 @@ export async function main() {
 		"figma_batch_create_variables",
 		{
 			description:
-				"Create up to 100 variables in one call. Each item: collectionId, name, resolvedType (COLOR/FLOAT/STRING/BOOLEAN), value, modeId. Returns created and failed lists.",
+				"Create up to 100 variables in one call. Each item: collectionId, name, resolvedType (COLOR/FLOAT/STRING/BOOLEAN/EASING/TIMING), value, modeId. Returns created and failed lists.",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				items: z
@@ -2642,10 +2913,17 @@ export async function main() {
 						z.object({
 							collectionId: z.string(),
 							name: z.string(),
-							resolvedType: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]),
+							resolvedType: z.enum([
+								"COLOR",
+								"FLOAT",
+								"STRING",
+								"BOOLEAN",
+								"EASING",
+								"TIMING",
+							]),
 							value: z.unknown().optional(),
 							modeId: z.string().optional(),
-							valuesByMode: z.record(z.unknown()).optional(),
+							valuesByMode: z.record(z.string(), z.unknown()).optional(),
 						}),
 					)
 					.max(100),
@@ -2661,7 +2939,13 @@ export async function main() {
 				items: Array<{
 					collectionId: string;
 					name: string;
-					resolvedType: "COLOR" | "FLOAT" | "STRING" | "BOOLEAN";
+					resolvedType:
+						| "COLOR"
+						| "FLOAT"
+						| "STRING"
+						| "BOOLEAN"
+						| "EASING"
+						| "TIMING";
 					value?: unknown;
 					modeId?: string;
 					valuesByMode?: Record<string, unknown>;
@@ -2740,9 +3024,11 @@ export async function main() {
 				tokens: z.array(
 					z.object({
 						name: z.string(),
-						type: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).optional(),
+						type: z
+							.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN", "EASING", "TIMING"])
+							.optional(),
 						value: z.unknown().optional(),
-						values: z.record(z.unknown()).optional(),
+						values: z.record(z.string(), z.unknown()).optional(),
 					}),
 				),
 			},
@@ -2814,11 +3100,20 @@ export async function main() {
 		"figma_check_design_parity",
 		{
 			description:
-				'Compare Figma design tokens (variables + styles) with code-side tokens. Critical for design-code gap analysis. Returns matching, inFigmaOnly, inCodeOnly, and divergent (same name, different value). Optional codeTokens: JSON string of expected tokens, e.g. {"primary": "#0066cc", "spacing.md": 16} or {"primary": {"value": "#0066cc"}}.',
-			inputSchema: { ...TARGET_FILE_SCHEMA, codeTokens: z.string().optional() },
+				'Compare Figma design tokens (variables + styles) with code-side tokens. Critical for design-code gap analysis. Returns matching, inFigmaOnly, inCodeOnly, and divergent (same name, different value). Optional codeTokens: JSON string of expected tokens, e.g. {"primary": "#0066cc", "spacing.md": 16} or {"primary": {"value": "#0066cc"}}. Variables are compared in ONE mode (default: the default mode of each collection); aliases are followed to the concrete value (aliasChain lists the variables followed). The reply names comparedMode and otherModes — pass mode (name or id, e.g. "Dark") to compare another.',
+			inputSchema: {
+				...TARGET_FILE_SCHEMA,
+				codeTokens: z.string().optional(),
+				mode: z
+					.string()
+					.optional()
+					.describe(
+						"Variable mode to compare, by name (case-insensitive) or id. Default: the default mode of each collection.",
+					),
+			},
 			annotations: { readOnlyHint: true },
 		},
-		async ({ figmaUrl, fileKey, codeTokens }) => {
+		async ({ figmaUrl, fileKey, codeTokens, mode }) => {
 			try {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
 				const [varsPayload, stylesPayload] = await Promise.all([
@@ -2826,23 +3121,114 @@ export async function main() {
 					conn.getLocalStyles("full"),
 				]);
 
-				const figmaMap = new Map<string, string>();
+				// v1.10.2: unloaded variables must not look like "no variables → all in code only"
+				if (!variablesLoaded(varsPayload)) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: JSON.stringify({
+									success: false,
+									error: "Variables not loaded",
+									hint: VARIABLES_NOT_LOADED_HINT,
+								}),
+							},
+						],
+						isError: true,
+					};
+				}
 
-				// Variables: name -> first mode value (normalized string)
+				const figmaMap = new Map<string, string>();
+				const aliasOf = new Map<string, string[]>();
+				const chainOf = (n: string) =>
+					aliasOf.has(n) ? { aliasChain: aliasOf.get(n) } : {};
+
+				// Variables: name -> value of the selected mode (default: first mode)
 				const variables =
 					(varsPayload as PluginVariablesPayload)?.variables || [];
 				const collections =
 					(varsPayload as PluginVariablesPayload)?.variableCollections || [];
 				const collectionNames = new Map<string, string>();
+				const collectionById = new Map<string, FigmaVariableCollection>();
 				for (const c of collections) {
 					collectionNames.set(c.id, c.name || c.id);
+					collectionById.set(c.id, c);
 				}
+				const variablesById = new Map<string, FigmaVariable>();
+				for (const v of variables) variablesById.set(v.id, v);
+				const available = allModeNames(collectionById.values());
+				if (
+					mode &&
+					!available.some(
+						(n) => n.toLowerCase() === mode.trim().toLowerCase(),
+					) &&
+					!collections.some((c: FigmaVariableCollection) =>
+						(c.modes || []).some(
+							(m: FigmaVariableMode) => modeIdOf(m) === mode,
+						),
+					)
+				) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: JSON.stringify({
+									success: false,
+									error: `Mode "${mode}" not found in any variable collection`,
+									availableModes: available,
+									hint: "mode parametresine availableModes içinden bir ad (ya da mod id'si) verin.",
+								}),
+							},
+						],
+						isError: true,
+					};
+				}
+				const usedModes = new Set<string>();
+				let modeFallbacks = 0;
+				let unresolvedAliases = 0;
+				let resolvedAliases = 0;
 				for (const v of variables) {
 					const name = v.name || v.id;
-					const val = v.valuesByMode;
-					const firstMode =
-						val && typeof val === "object" ? Object.values(val)[0] : undefined;
-					figmaMap.set(name, normalizeTokenValue(firstMode, v.resolvedType));
+					const picked = pickModeValue(v, collectionById, mode);
+					if (picked.modeName) usedModes.add(picked.modeName);
+					if (picked.fallback) modeFallbacks++;
+					// Aliases are followed to a concrete value (same collection: same mode;
+					// other collection: same mode name, else its default mode).
+					const resolved = resolveAliasValue(
+						picked.value,
+						{
+							collectionId: v.variableCollectionId,
+							modeId: picked.modeId,
+							modeName: picked.modeName,
+						},
+						variablesById,
+						collectionById,
+					);
+					if (resolved.aliasChain.length > 0) {
+						aliasOf.set(name, resolved.aliasChain);
+						resolvedAliases++;
+					}
+					if (resolved.unresolved) unresolvedAliases++;
+					figmaMap.set(
+						name,
+						normalizeTokenValue(resolved.value, v.resolvedType),
+					);
+				}
+				const modeInfo: Record<string, unknown> = {
+					comparedMode: mode ?? "default mode of each collection",
+					comparedModes: [...usedModes],
+					otherModes: available.filter((n) => !usedModes.has(n)),
+				};
+				if (modeFallbacks > 0) modeInfo.modeFallbackVariables = modeFallbacks;
+				if (resolvedAliases > 0) modeInfo.aliasesResolved = resolvedAliases;
+				if (unresolvedAliases > 0) {
+					modeInfo.aliasesUnresolved = unresolvedAliases;
+					modeInfo.aliasNote =
+						"Bazı alias zincirleri çözülemedi (hedef değişken yüklü değil ya da döngü); bu değerler 'alias:<id>' olarak kaldı.";
+				}
+				if ((modeInfo.otherModes as string[]).length > 0) {
+					modeInfo.modeNote =
+						"Yalnız comparedMode karşılaştırıldı; otherModes için mode parametresiyle tekrar çağırın (ör. Dark).";
 				}
 
 				// Paint styles: name -> color string
@@ -2868,6 +3254,7 @@ export async function main() {
 					const list = Array.from(figmaMap.entries()).map(([name, value]) => ({
 						name,
 						value,
+						...chainOf(name),
 					}));
 					return {
 						content: [
@@ -2881,6 +3268,7 @@ export async function main() {
 											"No codeTokens provided. Listing Figma tokens only. Pass codeTokens (JSON string) for parity comparison.",
 										figmaTokenCount: figmaMap.size,
 										figmaTokens: list,
+										...modeInfo,
 									},
 									null,
 									0,
@@ -2923,25 +3311,39 @@ export async function main() {
 					};
 				}
 
-				const matching: { name: string; value: string }[] = [];
+				const matching: {
+					name: string;
+					value: string;
+					aliasChain?: string[];
+				}[] = [];
 				const divergent: {
 					name: string;
 					figmaValue: string;
 					codeValue: string;
+					aliasChain?: string[];
 				}[] = [];
-				const inFigmaOnly: { name: string; value: string }[] = [];
+				const inFigmaOnly: {
+					name: string;
+					value: string;
+					aliasChain?: string[];
+				}[] = [];
 				const inCodeOnly: { name: string; value: string }[] = [];
 
 				for (const [name, figVal] of figmaMap) {
 					const codeVal = codeMap.get(name);
 					if (codeVal === undefined) {
-						inFigmaOnly.push({ name, value: figVal });
+						inFigmaOnly.push({ name, value: figVal, ...chainOf(name) });
 					} else {
 						codeMap.delete(name);
 						if (normalizeForCompare(figVal) === normalizeForCompare(codeVal)) {
-							matching.push({ name, value: figVal });
+							matching.push({ name, value: figVal, ...chainOf(name) });
 						} else {
-							divergent.push({ name, figmaValue: figVal, codeValue: codeVal });
+							divergent.push({
+								name,
+								figmaValue: figVal,
+								codeValue: codeVal,
+								...chainOf(name),
+							});
 						}
 					}
 				}
@@ -2961,6 +3363,7 @@ export async function main() {
 					divergent,
 					inFigmaOnly,
 					inCodeOnly,
+					...modeInfo,
 				};
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(out) }],
@@ -3004,6 +3407,22 @@ export async function main() {
 					conn.getLocalStyles(verbosity === "full" ? "full" : "summary"),
 				]);
 
+				// v1.10.2: unloaded variables are an error, not an empty token browser
+				if (!variablesLoaded(varsPayload)) {
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: JSON.stringify({
+									success: false,
+									error: "Variables not loaded",
+									hint: VARIABLES_NOT_LOADED_HINT,
+								}),
+							},
+						],
+						isError: true,
+					};
+				}
 				const variables =
 					(varsPayload as PluginVariablesPayload)?.variables || [];
 				const collections =
@@ -3012,13 +3431,15 @@ export async function main() {
 					(stylesPayload as PluginStylesPayload)?.paintStyles || [];
 				const textStyles =
 					(stylesPayload as PluginStylesPayload)?.textStyles || [];
+				let variablesWithOmittedModes = 0;
 
 				const collectionById = new Map<
 					string,
 					{
 						id: string;
 						name: string;
-						modes: Array<{ id: string; name: string }>;
+						modes: Array<{ id: string | undefined; name: string }>;
+						defaultModeId?: string;
 						variables: Array<Record<string, unknown>>;
 					}
 				>();
@@ -3027,9 +3448,10 @@ export async function main() {
 						id: c.id,
 						name: c.name,
 						modes: (c.modes || []).map((m: FigmaVariableMode) => ({
-							id: m.id,
+							id: modeIdOf(m),
 							name: m.name,
 						})),
+						...(c.defaultModeId ? { defaultModeId: c.defaultModeId } : {}),
 						variables: [],
 					});
 				}
@@ -3046,13 +3468,12 @@ export async function main() {
 						entry.valuesByMode = v.valuesByMode;
 						entry.scopes = v.scopes;
 					} else {
-						// summary: only the first mode's value (same shape, far smaller) — v1.9.16
-						const modes = v.valuesByMode as Record<string, unknown> | undefined;
-						const firstMode = modes ? Object.keys(modes)[0] : undefined;
-						entry.valuesByMode =
-							firstMode !== undefined
-								? { [firstMode]: modes?.[firstMode] }
-								: modes;
+						// summary: only the first mode's value (same shape, far smaller) — v1.9.16.
+						// v1.10.2: say how many modes were left out so it is not read as single-mode.
+						const slice = firstModeSlice(v.valuesByMode);
+						entry.valuesByMode = slice.valuesByMode;
+						// counted once in _summary (no per-variable field: ~17 KB per 1000 variables)
+						if (slice.modesOmitted > 0) variablesWithOmittedModes++;
 					}
 					c.variables.push(entry);
 				}
@@ -3078,6 +3499,16 @@ export async function main() {
 									},
 						),
 					},
+					...(variablesWithOmittedModes > 0
+						? {
+								_summary: {
+									firstModeOnly: true,
+									variablesWithOmittedModes,
+									note: "summary yalnız ilk modun değerini taşır; koleksiyonun modes listesinde birden fazla mod varsa değişkenlerin başka modları da vardır (verbosity:'full' hepsini verir).",
+									next: { verbosity: "full" },
+								},
+							}
+						: {}),
 				};
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(out) }],
@@ -3114,16 +3545,18 @@ export async function main() {
 			const currentPort = bridge.getPort();
 			const startError = bridge.getStartError();
 
-			// v1.8.0+: detect plugin/server version mismatch
-			const outdatedPlugins = connectedFiles.filter(
-				(f) =>
-					f.pluginVersion === null ||
-					(f.pluginVersion && f.pluginVersion !== FMCP_VERSION),
-			);
-			const versionWarning =
-				outdatedPlugins.length > 0
-					? `⚠️ Plugin version mismatch detected: ${outdatedPlugins.map((f) => `${f.fileName || "?"} (plugin v${f.pluginVersion ?? "<1.8.0"}, server v${FMCP_VERSION})`).join(", ")}. Reinstall the plugin from f-mcp-plugin/ for full v1.8.0 context-safe defaults.`
-					: undefined;
+			// v1.10.2: directional version diagnostics (plugin vs server, sibling bridges)
+			const report = buildStatusReport({
+				serverVersion: FMCP_VERSION,
+				port: currentPort,
+				preferredPort: bridge.getPreferredPort(),
+				listening,
+				startError,
+				files: connectedFiles,
+				siblings: bridge.getSiblingBridges(),
+				siblingsProbed: bridge.hasProbedSiblings(),
+			});
+			const versionWarning = report.versionWarning;
 
 			let msg: string;
 			if (!listening) {
@@ -3139,7 +3572,7 @@ export async function main() {
 
 			const autoIncremented = bridge.getPreferredPort() !== currentPort;
 			const portHint = !listening
-				? `All ports (5454-5470) are in use. Free a port or restart a stale instance.`
+				? (report.portHint ?? undefined)
 				: autoIncremented
 					? `Bridge auto-incremented to port ${currentPort} (preferred ${bridge.getPreferredPort()} was occupied). Plugin discovers automatically.`
 					: clientCount === 0
@@ -3171,6 +3604,10 @@ export async function main() {
 							...(startError && { startError }),
 							...(portHint && { portHint }),
 							...(versionWarning && { versionWarning }),
+							// v1.10.2: optional diagnostics (older consumers ignore them)
+							bridges: report.bridges,
+							versionReport: report.versionReport,
+							...(report.actions.length > 0 && { actions: report.actions }),
 							// v1.9.7 bootstrap
 							_bootstrap: bootstrap,
 							...(nextStep && { _nextStep: nextStep }),
@@ -3217,11 +3654,11 @@ export async function main() {
 					.describe("Parent node ID (default: current page)"),
 				// Auto-layout parameters (v1.8.0)
 				layoutMode: z
-					.enum(["NONE", "HORIZONTAL", "VERTICAL"])
+					.enum(["NONE", "HORIZONTAL", "VERTICAL", "GRID"])
 					.optional()
 					.default("VERTICAL")
 					.describe(
-						"Auto-layout direction. VERTICAL by default; pass 'NONE' for free-form frames.",
+						"Auto-layout direction. VERTICAL by default; pass 'NONE' for free-form frames. GRID creates a grid layout: itemSpacing becomes the row and column gap; axis alignment and wrap are ignored.",
 					),
 				paddingTop: z.number().optional().default(16),
 				paddingBottom: z.number().optional().default(16),
@@ -3242,7 +3679,14 @@ export async function main() {
 					.optional()
 					.default("AUTO"),
 				primaryAxisAlignItems: z
-					.enum(["MIN", "CENTER", "MAX", "SPACE_BETWEEN"])
+					.enum([
+						"MIN",
+						"CENTER",
+						"MAX",
+						"SPACE_BETWEEN",
+						"SPACE_EVENLY",
+						"SPACE_AROUND",
+					])
 					.optional()
 					.describe("Main-axis alignment (MIN=top/left, MAX=bottom/right)"),
 				counterAxisAlignItems: z
@@ -3318,122 +3762,35 @@ export async function main() {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey), {
 					mutating: true,
 				});
-				const autoPosition = x === undefined && !parentId;
-				const useAutoLayout = layoutMode !== "NONE";
-				const code = `
-					${
-						autoPosition
-							? `
-					let posX = 0;
-					const children = figma.currentPage.children;
-					if (children.length > 0) {
-						let maxX = 0;
-						children.forEach(c => {
-							const right = c.x + c.width;
-							if (right > maxX) maxX = right;
-						});
-						posX = maxX + 100;
-					}
-					`
-							: `let posX = ${x ?? 0};`
-					}
-					const frame = figma.createFrame();
-					frame.name = ${JSON.stringify(name)};
-					frame.x = posX; frame.y = ${y};
-					frame.resize(${width}, ${height});
-					${
-						useAutoLayout
-							? `
-					frame.layoutMode = ${JSON.stringify(layoutMode)};
-					frame.paddingTop = ${paddingTop};
-					frame.paddingBottom = ${paddingBottom};
-					frame.paddingLeft = ${paddingLeft};
-					frame.paddingRight = ${paddingRight};
-					frame.itemSpacing = ${itemSpacing};
-					frame.primaryAxisSizingMode = ${JSON.stringify(primaryAxisSizingMode)};
-					frame.counterAxisSizingMode = ${JSON.stringify(counterAxisSizingMode)};
-					${primaryAxisAlignItems ? `frame.primaryAxisAlignItems = ${JSON.stringify(primaryAxisAlignItems)};` : ""}
-					${counterAxisAlignItems ? `frame.counterAxisAlignItems = ${JSON.stringify(counterAxisAlignItems)};` : ""}
-					${layoutWrap ? `frame.layoutWrap = ${JSON.stringify(layoutWrap)};` : ""}
-					`
-							: ""
-					}
-					${cornerRadius != null ? `frame.cornerRadius = ${cornerRadius};` : ""}
-					// v1.8.1: DS token binding takes precedence over hardcoded values
-					${
-						fillVariableKey
-							? `
-					try {
-						const fillVar = await figma.variables.importVariableByKeyAsync(${JSON.stringify(fillVariableKey)});
-						const baseFill = { type: 'SOLID', color: { r: 1, g: 1, b: 1 }, opacity: 1 };
-						const boundFill = figma.variables.setBoundVariableForPaint(baseFill, 'color', fillVar);
-						frame.fills = [boundFill];
-					} catch (fillBindErr) {
-						console.warn('[figma_create_frame] fillVariableKey binding failed:', fillBindErr.message);
-					}
-					`
-							: fillColor
-								? `frame.fills = [{ type: 'SOLID', color: ${hexToRgbLiteral(fillColor)} }];`
-								: ""
-					}
-					${
-						paddingVariableKey
-							? `
-					try {
-						const padVar = await figma.variables.importVariableByKeyAsync(${JSON.stringify(paddingVariableKey)});
-						frame.setBoundVariable('paddingTop', padVar);
-						frame.setBoundVariable('paddingBottom', padVar);
-						frame.setBoundVariable('paddingLeft', padVar);
-						frame.setBoundVariable('paddingRight', padVar);
-					} catch (padBindErr) {
-						console.warn('[figma_create_frame] paddingVariableKey binding failed:', padBindErr.message);
-					}
-					`
-							: ""
-					}
-					${
-						itemSpacingVariableKey
-							? `
-					try {
-						const gapVar = await figma.variables.importVariableByKeyAsync(${JSON.stringify(itemSpacingVariableKey)});
-						frame.setBoundVariable('itemSpacing', gapVar);
-					} catch (gapBindErr) {
-						console.warn('[figma_create_frame] itemSpacingVariableKey binding failed:', gapBindErr.message);
-					}
-					`
-							: ""
-					}
-					${
-						cornerRadiusVariableKey
-							? `
-					try {
-						const radVar = await figma.variables.importVariableByKeyAsync(${JSON.stringify(cornerRadiusVariableKey)});
-						frame.setBoundVariable('topLeftRadius', radVar);
-						frame.setBoundVariable('topRightRadius', radVar);
-						frame.setBoundVariable('bottomLeftRadius', radVar);
-						frame.setBoundVariable('bottomRightRadius', radVar);
-					} catch (radBindErr) {
-						console.warn('[figma_create_frame] cornerRadiusVariableKey binding failed:', radBindErr.message);
-					}
-					`
-							: ""
-					}
-					${parentId ? `const parent = await figma.getNodeByIdAsync(${JSON.stringify(parentId)}); if (parent && 'appendChild' in parent) parent.appendChild(frame);` : ""}
-					const boundCount = frame.boundVariables ? Object.keys(frame.boundVariables).length : 0;
-					return { id: frame.id, name: frame.name, width: frame.width, height: frame.height, x: frame.x, y: frame.y, layoutMode: frame.layoutMode, boundVariableCount: boundCount };
-				`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								...(result as Record<string, unknown>),
-							}),
-						},
-					],
-				};
+				const code = buildCreateFrameCode({
+					name,
+					x,
+					y,
+					width,
+					height,
+					fillColor,
+					parentId,
+					layoutMode,
+					paddingTop,
+					paddingBottom,
+					paddingLeft,
+					paddingRight,
+					itemSpacing,
+					primaryAxisSizingMode,
+					counterAxisSizingMode,
+					primaryAxisAlignItems,
+					counterAxisAlignItems,
+					layoutWrap,
+					fillVariableKey,
+					paddingVariableKey,
+					itemSpacingVariableKey,
+					cornerRadiusVariableKey,
+					cornerRadius,
+				});
+				return await runGeneratedCode(conn, code, {
+					timeout: 10000,
+					shape: applyBindingErrors,
+				});
 			} catch (err) {
 				return {
 					content: [
@@ -3501,29 +3858,18 @@ export async function main() {
 					mutating: true,
 				});
 				invalidateCache();
-				const code = `
-					const node = figma.createText();
-					await figma.loadFontAsync({ family: ${JSON.stringify(fontFamily)}, style: ${JSON.stringify(fontStyle)} });
-					node.characters = ${JSON.stringify(text)};
-					node.name = ${JSON.stringify(name || text.slice(0, 30))};
-					node.x = ${x}; node.y = ${y};
-					node.fontSize = ${fontSize};
-					${fillColor ? `node.fills = [{ type: 'SOLID', color: ${hexToRgbLiteral(fillColor)} }];` : ""}
-					${parentId ? `const parent = await figma.getNodeByIdAsync(${JSON.stringify(parentId)}); if (parent && 'appendChild' in parent) parent.appendChild(node);` : ""}
-					return { id: node.id, name: node.name, characters: node.characters };
-				`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								...(result as Record<string, unknown>),
-							}),
-						},
-					],
-				};
+				const code = buildCreateTextCode({
+					text,
+					x,
+					y,
+					name,
+					fontSize,
+					fontFamily,
+					fontStyle,
+					fillColor,
+					parentId,
+				});
+				return await runGeneratedCode(conn, code, { timeout: 10000 });
 			} catch (err) {
 				return {
 					content: [
@@ -3578,28 +3924,17 @@ export async function main() {
 					mutating: true,
 				});
 				invalidateCache();
-				const code = `
-					const rect = figma.createRectangle();
-					rect.name = ${JSON.stringify(name)};
-					rect.x = ${x}; rect.y = ${y};
-					rect.resize(${width}, ${height});
-					${fillColor ? `rect.fills = [{ type: 'SOLID', color: ${hexToRgbLiteral(fillColor)} }];` : ""}
-					${cornerRadius !== undefined ? `rect.cornerRadius = ${cornerRadius};` : ""}
-					${parentId ? `const parent = await figma.getNodeByIdAsync(${JSON.stringify(parentId)}); if (parent && 'appendChild' in parent) parent.appendChild(rect);` : ""}
-					return { id: rect.id, name: rect.name };
-				`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								...(result as Record<string, unknown>),
-							}),
-						},
-					],
-				};
+				const code = buildCreateRectangleCode({
+					x,
+					y,
+					width,
+					height,
+					name,
+					fillColor,
+					cornerRadius,
+					parentId,
+				});
+				return await runGeneratedCode(conn, code, { timeout: 10000 });
 			} catch (err) {
 				return {
 					content: [
@@ -3648,18 +3983,7 @@ export async function main() {
 					group.name = ${JSON.stringify(name)};
 					return { id: group.id, name: group.name, childCount: group.children.length };
 				`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								...(result as Record<string, unknown>),
-							}),
-						},
-					],
-				};
+				return await runGeneratedCode(conn, code, { timeout: 10000 });
 			} catch (err) {
 				return {
 					content: [
@@ -3695,10 +4019,21 @@ export async function main() {
 					.max(50)
 					.describe("Node IDs to export (1-50)"),
 				format: z
-					.enum(["PNG", "SVG", "JPG", "PDF"])
+					.enum([
+						"PNG",
+						"SVG",
+						"JPG",
+						"PDF",
+						"SVG_STRING",
+						"MP4",
+						"GIF",
+						"WEBM",
+					])
 					.optional()
 					.default("PNG")
-					.describe("Export format"),
+					.describe(
+						"Export format. PNG/SVG/JPG/PDF are the tested set; SVG_STRING/MP4/GIF/WEBM are passed to exportAsync as-is (nodes that cannot export them report a per-node error; SVG_STRING returns the SVG text in each result's `svg` field (no base64; plugins older than 1.10.2 fail every node instead: use SVG); video formats only accept scales 0.5/0.75/1/1.5/2/3/4 and return large inline base64). JSON_REST_V1 is not offered.",
+					),
 				scale: z
 					.number()
 					.min(0.5)
@@ -3729,7 +4064,7 @@ export async function main() {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
 				const result = await conn.batchExportNodes({
 					nodeIds,
-					format: format as "PNG" | "SVG" | "JPG" | "PDF",
+					format,
 					scale,
 					svgOutlineText,
 					svgIncludeId,
@@ -3761,14 +4096,10 @@ export async function main() {
 						exported: successful.length,
 						failed: failed.length,
 						totalBytes,
-						results: results.map((r) => ({
-							nodeId: r.nodeId,
-							name: r.name,
-							format: r.format,
-							byteLength: r.byteLength,
-							...(r.base64 && { base64: r.base64 }),
-							...(r.error && { error: r.error }),
-						})),
+						...(exportFailureHint(format, successful.length, failed.length) && {
+							hint: exportFailureHint(format, successful.length, failed.length),
+						}),
+						results: mapExportResults(results),
 					}),
 				});
 
@@ -3872,32 +4203,7 @@ export async function main() {
 					};
 				}
 				const conn = getConnector(bridge, target.fileKey);
-				const code = `
-				var items = [];
-				var nodes = figma.root.findAll(function(n) { return n.type === 'COMPONENT' || n.type === 'COMPONENT_SET'; });
-				for (var i = 0; i < nodes.length; i++) {
-					var n = nodes[i];
-					if (n.type === 'COMPONENT' && n.parent && n.parent.type === 'COMPONENT_SET') continue;
-					var props = null;
-					if (n.type === 'COMPONENT_SET' && n.componentPropertyDefinitions) {
-						props = [];
-						var defs = n.componentPropertyDefinitions;
-						for (var k in defs) {
-							if (Object.prototype.hasOwnProperty.call(defs, k)) {
-								props.push({ name: k, type: defs[k].type, variantOptions: defs[k].variantOptions || null });
-							}
-						}
-					}
-					items.push({
-						name: n.name,
-						key: n.key,
-						kind: n.type,
-						props: props,
-						pageName: n.parent && n.parent.type === 'PAGE' ? n.parent.name : (n.parent && n.parent.parent && n.parent.parent.type === 'PAGE' ? n.parent.parent.name : null),
-					});
-				}
-				return { items: items, total: items.length };
-			`;
+				const code = buildEnumerateLibraryComponentsCode();
 				const result = (await conn.executeCodeViaUI(code, 30000)) as Record<
 					string,
 					unknown
@@ -4433,7 +4739,28 @@ export async function main() {
 					.min(1)
 					.max(500)
 					.optional()
-					.describe("Max results (default 100)"),
+					.describe("Max results per call (default 100)"),
+				offset: z
+					.number()
+					.min(0)
+					.optional()
+					.describe(
+						"Skip the first N matches (use next.offset from a truncated reply).",
+					),
+				countAll: z
+					.boolean()
+					.optional()
+					.describe(
+						"Opt-in: scan every collection and report the exact total (slower, can hit the time budget). Default: stop once the window is filled; a truncated reply then carries totalAtLeast and next.",
+					),
+				fromCollection: z
+					.number()
+					.int()
+					.min(0)
+					.optional()
+					.describe(
+						"Resume at this collection index (from next.fromCollection of a scanIncomplete reply); offset is then relative to it.",
+					),
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -4445,6 +4772,9 @@ export async function main() {
 				collectionName,
 				libraryName,
 				limit,
+				offset,
+				countAll,
+				fromCollection,
 			}: {
 				figmaUrl?: string;
 				fileKey?: string;
@@ -4452,30 +4782,22 @@ export async function main() {
 				collectionName?: string;
 				libraryName?: string;
 				limit?: number;
+				offset?: number;
+				countAll?: boolean;
+				fromCollection?: number;
 			}) => {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
-				const maxResults = limit ?? 100;
-				const q = query ? query.toLowerCase() : "";
-				const code = `
-				if (!figma.teamLibrary) return { success: false, error: "teamLibrary API not available" };
-				var cols = await figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync();
-				var filtered = cols;
-				${collectionName ? `filtered = filtered.filter(function(c) { return c.name === ${JSON.stringify(collectionName)}; });` : ""}
-				${libraryName ? `filtered = filtered.filter(function(c) { return c.libraryName === ${JSON.stringify(libraryName)}; });` : ""}
-				var results = [];
-				for (var ci = 0; ci < filtered.length && results.length < ${maxResults}; ci++) {
-					var col = filtered[ci];
-					var vars = await figma.teamLibrary.getVariablesInLibraryCollectionAsync(col.key);
-					for (var vi = 0; vi < vars.length && results.length < ${maxResults}; vi++) {
-						var v = vars[vi];
-						var nm = (v.name || "").toLowerCase();
-						if (!${JSON.stringify(q)} || nm.indexOf(${JSON.stringify(q)}) >= 0) {
-							results.push({ name: v.name, key: v.key, resolvedType: v.resolvedType, collection: col.name, library: col.libraryName });
-						}
-					}
-				}
-				return { success: true, count: results.length, variables: results };
-			`;
+				// v1.10.2: windowed scan (default cost = the old one); countAll opts into the
+				// exact total; a budget stop resumes via next.fromCollection
+				const code = buildLibraryVariablesCode({
+					query,
+					collectionName,
+					libraryName,
+					limit: limit ?? 100,
+					offset,
+					countAll,
+					fromCollection,
+				});
 				const result = await conn.executeCodeViaUI(code, 30000);
 				return {
 					content: [{ type: "text" as const, text: JSON.stringify(result) }],
@@ -4506,35 +4828,17 @@ export async function main() {
 					.string()
 					.describe("Variable import key from figma_get_library_variables"),
 				property: z
-					.enum([
-						"fills",
-						"strokes",
-						"paddingLeft",
-						"paddingRight",
-						"paddingTop",
-						"paddingBottom",
-						"itemSpacing",
-						"counterAxisSpacing",
-						"topLeftRadius",
-						"topRightRadius",
-						"bottomLeftRadius",
-						"bottomRightRadius",
-						"cornerRadius",
-						"strokeWeight",
-						"opacity",
-						"width",
-						"height",
-						"minWidth",
-						"minHeight",
-						"maxWidth",
-						"maxHeight",
-					])
-					.describe("Node property to bind the variable to"),
+					.enum(BIND_PROPERTIES)
+					.describe(
+						"Node property to bind the variable to. 'effects.<field>' and 'layoutGrids.<field>' bind on the effect / layout grid at paintIndex.",
+					),
 				paintIndex: z
 					.number()
 					.optional()
 					.default(0)
-					.describe("For fills/strokes: which paint index (default 0)"),
+					.describe(
+						"For fills/strokes/effects.*/layoutGrids.*: which entry (default 0)",
+					),
 			},
 			annotations: { destructiveHint: true },
 		},
@@ -4558,28 +4862,16 @@ export async function main() {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey), {
 					mutating: true,
 				});
-				const idx = paintIndex ?? 0;
-				const code = `
-				var variable = await figma.variables.importVariableByKeyAsync(${JSON.stringify(variableKey)});
-				var node = await figma.getNodeByIdAsync(${JSON.stringify(nodeId)});
-				if (!node) throw new Error("Node not found: " + ${JSON.stringify(nodeId)});
-				var prop = ${JSON.stringify(property)};
-				if (prop === "fills" || prop === "strokes") {
-					var paints = [];
-					for (var i = 0; i < node[prop].length; i++) paints.push(node[prop][i]);
-					if (!paints[${idx}]) throw new Error("No paint at index ${idx} on " + prop);
-					var boundPaint = figma.variables.setBoundVariableForPaint(paints[${idx}], "color", variable);
-					paints[${idx}] = boundPaint;
-					node[prop] = paints;
-				} else {
-					node.setBoundVariable(prop, variable);
-				}
-				return { success: true, nodeId: ${JSON.stringify(nodeId)}, property: prop, variableName: variable.name, variableId: variable.id };
-			`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [{ type: "text" as const, text: JSON.stringify(result) }],
-				};
+				const code = buildBindVariableCode({
+					variableKey,
+					nodeId,
+					property,
+					paintIndex: paintIndex ?? 0,
+				});
+				return await runGeneratedCode(conn, code, {
+					timeout: 10000,
+					mode: "raw",
+				});
 			},
 		),
 	);
@@ -4590,12 +4882,14 @@ export async function main() {
 		"figma_import_style",
 		{
 			description:
-				"Import a text, paint, or effect style from a team library by key, and optionally apply it to a node. " +
+				"Import a text, paint, effect, or grid style from a team library by key, and optionally apply it to a node. " +
 				"IMPORTANT: This API only imports PUBLISHED LIBRARY styles, NOT local file styles. " +
-				"For local styles, use 'node.fillStyleId = style.id' (or textStyleId/effectStyleId) directly via figma_execute. " +
+				"For local styles, use the *Async setters via figma_execute (await node.setFillStyleIdAsync(id), setStrokeStyleIdAsync, setEffectStyleIdAsync, setTextStyleIdAsync, setGridStyleIdAsync); the plain property setters (fillStyleId etc.) throw under dynamic-page. " +
 				"Get library style keys from .claude/libraries/ cache or REST API: figma_rest_api GET /v1/files/{fileKey}/styles. " +
-				"For TEXT styles: applies via setTextStyleIdAsync (includes font, size, weight). " +
-				"For PAINT styles: applies via fillStyleId. For EFFECT styles: applies via effectStyleId.",
+				"TEXT styles apply via setTextStyleIdAsync (includes font, size, weight). " +
+				"PAINT styles apply via setFillStyleIdAsync (default) or setStrokeStyleIdAsync (applyTo:'stroke'). " +
+				"EFFECT styles apply via setEffectStyleIdAsync, GRID styles via setGridStyleIdAsync. " +
+				"The reply names appliedAs, or applyNote when the style could not be applied to that node.",
 			inputSchema: {
 				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
 				fileKey: z
@@ -4613,6 +4907,11 @@ export async function main() {
 					.describe(
 						"Node ID to apply the style to (optional — omit to just import)",
 					),
+				applyTo: z
+					.enum(["fill", "stroke"])
+					.optional()
+					.default("fill")
+					.describe("PAINT styles only: apply as fill (default) or as stroke."),
 			},
 			annotations: { destructiveHint: true },
 		},
@@ -4622,55 +4921,23 @@ export async function main() {
 				fileKey,
 				styleKey,
 				nodeId,
+				applyTo,
 			}: {
 				figmaUrl?: string;
 				fileKey?: string;
 				styleKey: string;
 				nodeId?: string;
+				applyTo?: "fill" | "stroke";
 			}) => {
 				invalidateCache();
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey), {
 					mutating: true,
 				});
-				const code = `
-				var style;
-				try {
-					style = await figma.importStyleByKeyAsync(${JSON.stringify(styleKey)});
-				} catch (e) {
-					var origMsg = e && e.message ? e.message : String(e);
-					throw new Error(
-						"importStyleByKeyAsync failed for key '" + ${JSON.stringify(styleKey)} + "'. " +
-						"This API only works with PUBLISHED LIBRARY styles. " +
-						"Local file styles cannot be imported this way — use 'node.fillStyleId/textStyleId/effectStyleId = <localStyleId>' directly via figma_execute. " +
-						"To find library style keys, use REST API: GET /v1/files/{fileKey}/styles. " +
-						"Original error: " + origMsg
-					);
-				}
-				var applied = false;
-				${
-					nodeId
-						? `
-				var node = await figma.getNodeByIdAsync(${JSON.stringify(nodeId)});
-				if (!node) throw new Error("Node not found: " + ${JSON.stringify(nodeId)});
-				if (style.type === "TEXT" && node.type === "TEXT") {
-					await node.setTextStyleIdAsync(style.id);
-					applied = true;
-				} else if (style.type === "PAINT") {
-					node.fillStyleId = style.id;
-					applied = true;
-				} else if (style.type === "EFFECT") {
-					node.effectStyleId = style.id;
-					applied = true;
-				}
-				`
-						: ""
-				}
-				return { success: true, styleId: style.id, styleName: style.name, styleType: style.type, applied: applied };
-			`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [{ type: "text" as const, text: JSON.stringify(result) }],
-				};
+				const code = buildImportStyleCode({ styleKey, nodeId, applyTo });
+				return await runGeneratedCode(conn, code, {
+					timeout: 10000,
+					mode: "raw",
+				});
 			},
 		),
 	);
@@ -4682,7 +4949,7 @@ export async function main() {
 		{
 			description:
 				"Get diagnostic info about plugin connection health: uptime, connected clients, " +
-				"pending requests, bridge version, memory usage.",
+				"pending requests, bridge/plugin versions, sibling bridges, memory usage.",
 			inputSchema: {},
 			annotations: { readOnlyHint: true },
 		},
@@ -4690,6 +4957,16 @@ export async function main() {
 			const clients = bridge.listConnectedFiles();
 			const tokenInfo = bridge.getFigmaRestToken();
 			const mem = process.memoryUsage();
+			const report = buildStatusReport({
+				serverVersion: FMCP_VERSION,
+				port: bridge.getPort(),
+				preferredPort: bridge.getPreferredPort(),
+				listening: bridge.isListening(),
+				startError: bridge.getStartError(),
+				files: clients,
+				siblings: bridge.getSiblingBridges(),
+				siblingsProbed: bridge.hasProbedSiblings(),
+			});
 			return {
 				content: [
 					{
@@ -4703,7 +4980,13 @@ export async function main() {
 							connectedFiles: clients.map((c) => ({
 								fileKey: c.fileKey,
 								fileName: c.fileName,
+								pluginVersion: c.pluginVersion,
 							})),
+							serverVersion: FMCP_VERSION,
+							pendingRequests: bridge.getPendingRequestCount(),
+							bridges: report.bridges,
+							versionReport: report.versionReport,
+							...(report.actions.length > 0 && { actions: report.actions }),
 							uptime: Math.round(process.uptime()),
 							memoryMB: {
 								rss: Math.round(mem.rss / 1024 / 1024),
@@ -4855,7 +5138,7 @@ export async function main() {
 					};
 				}
 				const me = (await res.json()) as { handle?: string; email?: string };
-				bridge.setFigmaRestToken(token);
+				bridge.setFigmaRestToken(token, `mcp-tool:${bridge.getClientName()}`);
 
 				// Read rate limit headers
 				const remaining = parseInt(
@@ -5195,7 +5478,7 @@ export async function main() {
 				"transition type (Dissolve/Smart animate/Scroll animate/Move in-out/Push/Slide in-out) with direction (LEFT/RIGHT/TOP/BOTTOM) + " +
 				"easing + duration (ms, converted to seconds internally) + matchLayers (only on DirectionalTransition per Figma schema). " +
 				"Uses Figma Plugin API setReactionsAsync (reactions property is readonly in 2024+ API). " +
-				"v1 scope: SET_VARIABLE, SET_VARIABLE_MODE, UPDATE_MEDIA_RUNTIME, CONDITIONAL actions are NOT included (future release). " +
+				"Also supports SET_VARIABLE, SET_VARIABLE_MODE, CONDITIONAL and UPDATE_MEDIA_RUNTIME actions (variableId/variableValue, variableCollectionId/variableModeId, conditionalBlocks, mediaAction) and ON_MEDIA_HIT / ON_MEDIA_END triggers. " +
 				"Overlay background/close-on-outside are readonly in Plugin API — configure in Figma UI (Prototype tab -> Advanced -> Overlay).",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
@@ -5222,9 +5505,17 @@ export async function main() {
 						"MOUSE_UP",
 						"MOUSE_DOWN",
 						"ON_KEY_DOWN",
+						"ON_MEDIA_HIT",
+						"ON_MEDIA_END",
 					])
 					.optional()
 					.default("ON_CLICK"),
+				mediaHitTime: z
+					.number()
+					.optional()
+					.describe(
+						"Required when trigger=ON_MEDIA_HIT (media time at which it fires).",
+					),
 				timeout: z
 					.number()
 					.optional()
@@ -5235,7 +5526,7 @@ export async function main() {
 					.number()
 					.optional()
 					.describe(
-						"Seconds — optional hold-delay for MOUSE_* triggers (e.g. 0.3 = 300ms hover before firing).",
+						"Seconds — hold-delay for MOUSE_* triggers (e.g. 0.3 = 300ms hover before firing). The Plugin API requires a delay on these triggers, so 0 is sent when omitted.",
 					),
 				keyCodes: z
 					.array(z.number())
@@ -5264,6 +5555,10 @@ export async function main() {
 						"SCROLL_TO",
 						"CHANGE_TO",
 						"URL",
+						"SET_VARIABLE",
+						"SET_VARIABLE_MODE",
+						"CONDITIONAL",
+						"UPDATE_MEDIA_RUNTIME",
 					])
 					.optional()
 					.default("NAVIGATE")
@@ -5271,6 +5566,71 @@ export async function main() {
 						"BACK action: Figma transition param'ını IGNORE eder ve önceki NAVIGATE'in yönünü otomatik ters uygular (audit'te transition: null görünür, Present modda doğru animasyon oynar).",
 					),
 				url: z.string().optional().describe("Required when action=URL."),
+				openInNewTab: z
+					.boolean()
+					.optional()
+					.describe("action=URL only: open the link in a new tab."),
+				variableId: z
+					.string()
+					.optional()
+					.describe(
+						"Required when action=SET_VARIABLE (e.g. 'VariableID:1:2').",
+					),
+				variableValue: z
+					.unknown()
+					.optional()
+					.describe(
+						"action=SET_VARIABLE: Plugin API VariableData object ({type?, resolvedType?, value?}).",
+					),
+				variableCollectionId: z
+					.string()
+					.optional()
+					.describe("Required when action=SET_VARIABLE_MODE."),
+				variableModeId: z
+					.string()
+					.optional()
+					.describe("Required when action=SET_VARIABLE_MODE."),
+				conditionalBlocks: z
+					.array(z.unknown())
+					.optional()
+					.describe(
+						"Required when action=CONDITIONAL: Plugin API ConditionalBlock[] ({condition?: VariableData, actions: Action[]}).",
+					),
+				mediaAction: z
+					.enum([
+						"PLAY",
+						"PAUSE",
+						"TOGGLE_PLAY_PAUSE",
+						"MUTE",
+						"UNMUTE",
+						"TOGGLE_MUTE_UNMUTE",
+						"SKIP_FORWARD",
+						"SKIP_BACKWARD",
+						"SKIP_TO",
+					])
+					.optional()
+					.describe(
+						"Required when action=UPDATE_MEDIA_RUNTIME. destinationNodeId (optional) is the media node; omit for the node itself.",
+					),
+				amountToSkip: z
+					.number()
+					.optional()
+					.describe("mediaAction=SKIP_FORWARD / SKIP_BACKWARD."),
+				newTimestamp: z.number().optional().describe("mediaAction=SKIP_TO."),
+				resetScrollPosition: z
+					.boolean()
+					.optional()
+					.describe("NODE actions: reset the destination's scroll position."),
+				resetVideoPosition: z
+					.boolean()
+					.optional()
+					.describe("NODE actions: reset video position on the destination."),
+				resetInteractiveComponents: z
+					.boolean()
+					.optional()
+					.describe(
+						"NODE actions: reset interactive components on the destination.",
+					),
 				transitionType: z
 					.enum([
 						"INSTANT",
@@ -5321,9 +5681,29 @@ export async function main() {
 						"EASE_IN_BACK",
 						"EASE_OUT_BACK",
 						"EASE_IN_AND_OUT_BACK",
+						"CUSTOM_CUBIC_BEZIER",
+						"CUSTOM_SPRING",
 					])
 					.optional()
 					.default("EASE_OUT"),
+				easingFunctionCubicBezier: z
+					.object({
+						x1: z.number(),
+						y1: z.number(),
+						x2: z.number(),
+						y2: z.number(),
+					})
+					.optional()
+					.describe("Required when easing=CUSTOM_CUBIC_BEZIER."),
+				easingFunctionSpring: z
+					.object({
+						mass: z.number(),
+						stiffness: z.number(),
+						damping: z.number(),
+						initialVelocity: z.number(),
+					})
+					.optional()
+					.describe("Required when easing=CUSTOM_SPRING."),
 				preserveScrollPosition: z.boolean().optional().default(false),
 				overlayRelativePosition: z
 					.object({ x: z.number(), y: z.number() })
@@ -5346,27 +5726,68 @@ export async function main() {
 			trigger,
 			timeout,
 			mouseDelay,
+			mediaHitTime,
 			keyCodes,
 			device,
 			action,
 			url,
+			openInNewTab,
+			variableId,
+			variableValue,
+			variableCollectionId,
+			variableModeId,
+			conditionalBlocks,
+			mediaAction,
+			amountToSkip,
+			newTimestamp,
+			resetScrollPosition,
+			resetVideoPosition,
+			resetInteractiveComponents,
 			transitionType,
 			direction,
 			matchLayers,
 			duration,
 			easing,
+			easingFunctionCubicBezier,
+			easingFunctionSpring,
 			preserveScrollPosition,
 			overlayRelativePosition,
 			replace,
 		}) => {
 			try {
 				invalidateCache();
-				// TS-side param validation (fail fast, before hitting the plugin)
-				if (trigger === "ON_KEY_DOWN" && (!keyCodes || keyCodes.length === 0)) {
-					throw new Error(
-						"KEYCODES_REQUIRED: trigger=ON_KEY_DOWN için keyCodes (en az 1 tuş kodu) gerekli",
-					);
-				}
+				// TS-side param validation (fail fast, before hitting the plugin).
+				// Trigger / extra action / easing objects are built from the typings shapes.
+				const triggerObject = buildTriggerObject({
+					trigger,
+					timeout,
+					mouseDelay,
+					keyCodes,
+					device,
+					mediaHitTime,
+				});
+				const isExtraAction = (EXTRA_ACTIONS as readonly string[]).includes(
+					action,
+				);
+				const extraActionObject = isExtraAction
+					? buildExtraActionObject({
+							action,
+							variableId,
+							variableValue,
+							variableCollectionId,
+							variableModeId,
+							conditionalBlocks,
+							mediaAction,
+							destinationId: destinationNodeId ?? null,
+							amountToSkip,
+							newTimestamp,
+						})
+					: null;
+				const easingObject = buildEasingObject({
+					easing,
+					easingFunctionCubicBezier,
+					easingFunctionSpring,
+				});
 				const directionalTypes = [
 					"MOVE_IN",
 					"MOVE_OUT",
@@ -5382,26 +5803,12 @@ export async function main() {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey), {
 					mutating: true,
 				});
-				// Trigger extras (inject into the generated JS as an object literal fragment)
-				let triggerExtras = "";
-				if (trigger === "AFTER_TIMEOUT") {
-					triggerExtras = `, timeout: ${timeout ?? 1000}`;
-				} else if (trigger === "ON_KEY_DOWN") {
-					triggerExtras = `, device: ${JSON.stringify(device)}, keyCodes: ${JSON.stringify(keyCodes ?? [])}`;
-				} else if (
-					["MOUSE_UP", "MOUSE_DOWN", "MOUSE_ENTER", "MOUSE_LEAVE"].includes(
-						trigger,
-					) &&
-					mouseDelay !== undefined
-				) {
-					triggerExtras = `, delay: ${mouseDelay}`;
-				}
 				const code = `
 					const src = await figma.getNodeByIdAsync(${JSON.stringify(sourceNodeId)});
 					if (!src) throw new Error("SOURCE_NOT_FOUND: " + ${JSON.stringify(sourceNodeId)});
 					if (typeof src.setReactionsAsync !== "function") throw new Error("UNSUPPORTED_NODE_TYPE: " + src.type);
 
-					const NO_DEST = ["BACK","CLOSE","URL"].indexOf(${JSON.stringify(action)}) !== -1;
+					const NO_DEST = ["BACK","CLOSE","URL","SET_VARIABLE","SET_VARIABLE_MODE","CONDITIONAL","UPDATE_MEDIA_RUNTIME"].indexOf(${JSON.stringify(action)}) !== -1;
 					let destId = null;
 					if (!NO_DEST) {
 						if (!${JSON.stringify(destinationNodeId || "")}) throw new Error("DESTINATION_REQUIRED: action=" + ${JSON.stringify(action)});
@@ -5417,12 +5824,13 @@ export async function main() {
 						destId = dst.id;
 					}
 
-					const triggerObj = { type: ${JSON.stringify(trigger)}${triggerExtras} };
+					const triggerObj = ${JSON.stringify(triggerObject)};
 
 					let actionObj;
-					if (${JSON.stringify(action)} === "BACK") actionObj = { type: "BACK" };
+					if (${JSON.stringify(isExtraAction)}) actionObj = ${JSON.stringify(extraActionObject)};
+					else if (${JSON.stringify(action)} === "BACK") actionObj = { type: "BACK" };
 					else if (${JSON.stringify(action)} === "CLOSE") actionObj = { type: "CLOSE" };
-					else if (${JSON.stringify(action)} === "URL") actionObj = { type: "URL", url: ${JSON.stringify(url || "")} };
+					else if (${JSON.stringify(action)} === "URL") actionObj = { type: "URL", url: ${JSON.stringify(url || "")}${openInNewTab !== undefined ? `, openInNewTab: ${openInNewTab}` : ""} };
 					else {
 						const navMap = { NAVIGATE: "NAVIGATE", OVERLAY: "OVERLAY", SWAP: "SWAP", SCROLL_TO: "SCROLL_TO", CHANGE_TO: "CHANGE_TO" };
 						const tranType = ${JSON.stringify(transitionType)};
@@ -5430,7 +5838,7 @@ export async function main() {
 						const isDirectional = ["MOVE_IN","MOVE_OUT","PUSH","SLIDE_IN","SLIDE_OUT"].indexOf(tranType) !== -1;
 						let transitionObj = null;
 						if (!isInstant) {
-							transitionObj = { type: tranType, easing: { type: ${JSON.stringify(easing)} }, duration: ${duration} / 1000 };
+							transitionObj = { type: tranType, easing: ${JSON.stringify(easingObject)}, duration: ${duration} / 1000 };
 							if (isDirectional) {
 								transitionObj.direction = ${JSON.stringify(direction || "RIGHT")};
 								// v1.9.11 fix: matchLayers key REQUIRED on DirectionalTransition (Figma schema).
@@ -5448,6 +5856,9 @@ export async function main() {
 							preserveScrollPosition: ${preserveScrollPosition}
 						};
 						${overlayRelativePosition ? `if (${JSON.stringify(action)} === "OVERLAY") actionObj.overlayRelativePosition = ${JSON.stringify(overlayRelativePosition)};` : ""}
+						${resetScrollPosition !== undefined ? `actionObj.resetScrollPosition = ${resetScrollPosition};` : ""}
+						${resetVideoPosition !== undefined ? `actionObj.resetVideoPosition = ${resetVideoPosition};` : ""}
+						${resetInteractiveComponents !== undefined ? `actionObj.resetInteractiveComponents = ${resetInteractiveComponents};` : ""}
 						// v1.9.10 NOT: overlayCloseOnClickOutside and overlayBackgroundColor params removed
 						// — FrameNode.overlayBackgroundInteraction and overlayBackground are readonly in Plugin API.
 						// User must configure these in Figma UI (Prototype tab -> Advanced -> Overlay).
@@ -5460,18 +5871,7 @@ export async function main() {
 					const after = (src.reactions) || [];
 					return { id: src.id, reactionsCount: after.length, trigger: triggerObj.type, action: actionObj.type, destinationId: destId, transitionType: ${JSON.stringify(transitionType)}, direction: ${JSON.stringify(direction || null)} };
 				`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								...(result as Record<string, unknown>),
-							}),
-						},
-					],
-				};
+				return await runGeneratedCode(conn, code, { timeout: 10000 });
 			} catch (err) {
 				return {
 					content: [
@@ -5515,6 +5915,7 @@ export async function main() {
 					.string()
 					.optional()
 					.describe("Target a specific connected file."),
+				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -5524,6 +5925,8 @@ export async function main() {
 			includeFlowStartingPoints,
 			figmaUrl,
 			fileKey,
+			output,
+			maxKB,
 		}) => {
 			try {
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey));
@@ -5561,6 +5964,7 @@ export async function main() {
 							const r = await getR(root);
 							if (r.length) results.push(summarize(root, r));
 						}
+						if (root.type === "PAGE" && typeof root.loadAsync === "function") await root.loadAsync();
 						if ("findAll" in root) {
 							const descendants = root.findAll(n => hasReactions(n));
 							for (const n of descendants) {
@@ -5579,7 +5983,11 @@ export async function main() {
 					return { connections: results, totalReactions: results.reduce((s, r) => s + r.reactions.length, 0), flowStartingPoints: fsps };
 				`;
 				const result = await conn.executeCodeViaUI(code, 15000);
-				return toolResult(result, "figma_get_prototype_connections");
+				return toolResult(result, "figma_get_prototype_connections", {
+					output,
+					maxKB,
+					fileHint: fileKey,
+				});
 			} catch (err) {
 				return {
 					content: [
@@ -5649,18 +6057,7 @@ export async function main() {
 					if (${JSON.stringify(description)}) node.setPluginData("flow.description", ${JSON.stringify(description)});
 					return { id: node.id, name: ${JSON.stringify(name)}, total: (page.flowStartingPoints || []).length };
 				`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								...(result as Record<string, unknown>),
-							}),
-						},
-					],
-				};
+				return await runGeneratedCode(conn, code, { timeout: 10000 });
 			} catch (err) {
 				return {
 					content: [
@@ -5685,7 +6082,7 @@ export async function main() {
 				"Create a variant state-change interaction on an INSTANCE/variant node (hover/press/focus -> variant). " +
 				"Uses reactions API with navigation: CHANGE_TO. Target variant resolved by id or name within the same COMPONENT_SET. " +
 				"Uses getMainComponentAsync for deprecation-safe main component access. " +
-				"v1 supports INSTANT/DISSOLVE/SMART_ANIMATE transitions (DirectionalTransition not applicable to variants).",
+				"Supports INSTANT/DISSOLVE/SMART_ANIMATE/SCROLL_ANIMATE transitions (DirectionalTransition not applicable to variants).",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				nodeId: z.string().describe("INSTANCE or variant node id."),
@@ -5698,9 +6095,42 @@ export async function main() {
 						"MOUSE_DOWN",
 						"MOUSE_UP",
 						"ON_CLICK",
+						"ON_DRAG",
+						"AFTER_TIMEOUT",
+						"ON_KEY_DOWN",
+						"ON_MEDIA_HIT",
+						"ON_MEDIA_END",
 					])
 					.optional()
 					.default("ON_HOVER"),
+				timeout: z
+					.number()
+					.optional()
+					.describe("trigger=AFTER_TIMEOUT: milliseconds (default 1000)."),
+				mouseDelay: z
+					.number()
+					.optional()
+					.describe(
+						"MOUSE_* triggers: delay in seconds (0 is sent when omitted).",
+					),
+				keyCodes: z
+					.array(z.number())
+					.optional()
+					.describe("Required when trigger=ON_KEY_DOWN."),
+				device: z
+					.enum([
+						"KEYBOARD",
+						"XBOX_ONE",
+						"PS4",
+						"SWITCH_PRO",
+						"UNKNOWN_CONTROLLER",
+					])
+					.optional()
+					.default("KEYBOARD"),
+				mediaHitTime: z
+					.number()
+					.optional()
+					.describe("Required when trigger=ON_MEDIA_HIT."),
 				targetVariantId: z.string().optional(),
 				targetVariantName: z
 					.string()
@@ -5709,7 +6139,7 @@ export async function main() {
 						"Variant name (e.g. 'State=Hover') — resolved within the source's COMPONENT_SET.",
 					),
 				transitionType: z
-					.enum(["INSTANT", "DISSOLVE", "SMART_ANIMATE"])
+					.enum(["INSTANT", "DISSOLVE", "SMART_ANIMATE", "SCROLL_ANIMATE"])
 					.optional()
 					.default("SMART_ANIMATE")
 					.describe(
@@ -5726,9 +6156,32 @@ export async function main() {
 						"QUICK",
 						"BOUNCY",
 						"SLOW",
+						"EASE_IN_BACK",
+						"EASE_OUT_BACK",
+						"EASE_IN_AND_OUT_BACK",
+						"CUSTOM_CUBIC_BEZIER",
+						"CUSTOM_SPRING",
 					])
 					.optional()
 					.default("EASE_IN"),
+				easingFunctionCubicBezier: z
+					.object({
+						x1: z.number(),
+						y1: z.number(),
+						x2: z.number(),
+						y2: z.number(),
+					})
+					.optional()
+					.describe("Required when easing=CUSTOM_CUBIC_BEZIER."),
+				easingFunctionSpring: z
+					.object({
+						mass: z.number(),
+						stiffness: z.number(),
+						damping: z.number(),
+						initialVelocity: z.number(),
+					})
+					.optional()
+					.describe("Required when easing=CUSTOM_SPRING."),
 			},
 		},
 		async ({
@@ -5736,14 +6189,34 @@ export async function main() {
 			fileKey,
 			nodeId,
 			trigger,
+			timeout,
+			mouseDelay,
+			keyCodes,
+			device,
+			mediaHitTime,
 			targetVariantId,
 			targetVariantName,
 			transitionType,
 			duration,
 			easing,
+			easingFunctionCubicBezier,
+			easingFunctionSpring,
 		}) => {
 			try {
 				invalidateCache();
+				const triggerObject = buildTriggerObject({
+					trigger,
+					timeout,
+					mouseDelay,
+					keyCodes,
+					device,
+					mediaHitTime,
+				});
+				const easingObject = buildEasingObject({
+					easing,
+					easingFunctionCubicBezier,
+					easingFunctionSpring,
+				});
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey), {
 					mutating: true,
 				});
@@ -5766,10 +6239,10 @@ export async function main() {
 					let transitionObj = null;
 					if (tranType !== "INSTANT") {
 						// v1.9.10 fix: NO matchLayers for SMART_ANIMATE / DISSOLVE — Figma schema rejects it on SimpleTransition.
-						transitionObj = { type: tranType, easing: { type: ${JSON.stringify(easing)} }, duration: ${duration} / 1000 };
+						transitionObj = { type: tranType, easing: ${JSON.stringify(easingObject)}, duration: ${duration} / 1000 };
 					}
 					const reaction = {
-						trigger: { type: ${JSON.stringify(trigger)} },
+						trigger: ${JSON.stringify(triggerObject)},
 						actions: [{
 							type: "NODE",
 							destinationId: targetId,
@@ -5784,18 +6257,7 @@ export async function main() {
 					const after = (node.reactions) || [];
 					return { id: node.id, targetVariantId: targetId, reactionsCount: after.length };
 				`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								...(result as Record<string, unknown>),
-							}),
-						},
-					],
-				};
+				return await runGeneratedCode(conn, code, { timeout: 10000 });
 			} catch (err) {
 				return {
 					content: [
@@ -5817,23 +6279,36 @@ export async function main() {
 		"figma_set_scroll_behavior",
 		{
 			description:
-				"Set a node's scroll behavior (Figma Prototype panel > Scroll behavior). " +
-				"overflowDirection (FrameNode): NONE/HORIZONTAL/VERTICAL/BOTH — defines prototype scroll axis. " +
-				"scrollBehavior (SceneNode): SCROLLS/FIXED/STICKY_SCROLLS — FIXED = sticky header, STICKY_SCROLLS = becomes sticky after scrolling past. " +
-				"At least one of overflowDirection or scrollBehavior must be provided.",
+				"Set a frame's prototype scroll settings (Figma Prototype panel > Scroll behavior). " +
+				"overflowDirection: NONE/HORIZONTAL/VERTICAL/BOTH, defines the prototype scroll axis; node types FRAME, COMPONENT, INSTANCE, SLOT (COMPONENT_SET has none). " +
+				"numberOfFixedChildren: N = how many children of the scrolling frame are fixed while it scrolls, counted from the top of the layer stack, i.e. the LAST N entries of children (same node types; Plugin API: 'fixed layers are not a per-layer boolean'). " +
+				"scrollBehavior (SCROLLS/FIXED/STICKY_SCROLLS) is NOT a Plugin API property (typings 1.143.0); it is only applied when the node itself exposes it, otherwise the call fails with SCROLL_BEHAVIOR_UNSUPPORTED naming the node type. " +
+				"The reply of numberOfFixedChildren lists fixedChildIds (the topmost = last N children), so the pinned layers can be checked. " +
+				"At least one of overflowDirection, numberOfFixedChildren or scrollBehavior must be provided.",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				nodeId: z
 					.string()
 					.describe(
-						"Target node id (FRAME/COMPONENT/COMPONENT_SET/INSTANCE for overflowDirection; any SceneNode for scrollBehavior).",
+						"Target node id (FRAME/COMPONENT/INSTANCE/SLOT for overflowDirection and numberOfFixedChildren).",
 					),
 				overflowDirection: z
 					.enum(["NONE", "HORIZONTAL", "VERTICAL", "BOTH"])
 					.optional(),
+				numberOfFixedChildren: z
+					.number()
+					.int()
+					.min(0)
+					.optional()
+					.describe(
+						"Number of fixed children of the scrolling frame (0 = none). Must not exceed the child count.",
+					),
 				scrollBehavior: z
 					.enum(["SCROLLS", "FIXED", "STICKY_SCROLLS"])
-					.optional(),
+					.optional()
+					.describe(
+						"Not part of the Plugin API; fails with a clear error on nodes that do not expose it.",
+					),
 			},
 		},
 		async ({
@@ -5841,56 +6316,30 @@ export async function main() {
 			fileKey,
 			nodeId,
 			overflowDirection,
+			numberOfFixedChildren,
 			scrollBehavior,
 		}) => {
 			try {
-				if (!overflowDirection && !scrollBehavior) {
+				if (
+					!overflowDirection &&
+					numberOfFixedChildren === undefined &&
+					!scrollBehavior
+				) {
 					throw new Error(
-						"MISSING_PARAM: overflowDirection veya scrollBehavior'dan en az biri verilmeli",
+						"MISSING_PARAM: overflowDirection, numberOfFixedChildren veya scrollBehavior'dan en az biri verilmeli",
 					);
 				}
 				invalidateCache();
 				const conn = getConnector(bridge, resolveFileKey(figmaUrl, fileKey), {
 					mutating: true,
 				});
-				const code = `
-					const node = await figma.getNodeByIdAsync(${JSON.stringify(nodeId)});
-					if (!node) throw new Error("NODE_NOT_FOUND: " + ${JSON.stringify(nodeId)});
-					const results = {};
-					${
-						overflowDirection
-							? `
-					if (node.type !== "FRAME" && node.type !== "COMPONENT" && node.type !== "COMPONENT_SET" && node.type !== "INSTANCE") {
-						throw new Error("OVERFLOW_REQUIRES_FRAME_LIKE: " + node.type);
-					}
-					node.overflowDirection = ${JSON.stringify(overflowDirection)};
-					results.overflowDirection = node.overflowDirection;
-					`
-							: ""
-					}
-					${
-						scrollBehavior
-							? `
-					if (!("scrollBehavior" in node)) throw new Error("SCROLL_BEHAVIOR_UNSUPPORTED: " + node.type);
-					node.scrollBehavior = ${JSON.stringify(scrollBehavior)};
-					results.scrollBehavior = node.scrollBehavior;
-					`
-							: ""
-					}
-					return { id: node.id, ...results };
-				`;
-				const result = await conn.executeCodeViaUI(code, 10000);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: JSON.stringify({
-								success: true,
-								...(result as Record<string, unknown>),
-							}),
-						},
-					],
-				};
+				const code = buildScrollBehaviorCode({
+					nodeId,
+					overflowDirection,
+					numberOfFixedChildren,
+					scrollBehavior,
+				});
+				return await runGeneratedCode(conn, code, { timeout: 10000 });
 			} catch (err) {
 				return {
 					content: [
@@ -5912,7 +6361,8 @@ export async function main() {
 		"figma_get_rest_token_status",
 		{
 			description:
-				"Check if a Figma REST API token is set and view rate limit usage.",
+				"Check if a Figma REST API token is set and view rate limit usage. " +
+				"tokenFingerprint (first 8 hex chars of sha256 of the token) lets two sessions tell whether they hold the same token; setBy names which client or file set it. The token itself is never returned.",
 			inputSchema: {},
 			annotations: { readOnlyHint: true },
 		},
@@ -5948,6 +6398,8 @@ export async function main() {
 						text: JSON.stringify({
 							hasToken: true,
 							setAt: new Date(tokenInfo.setAt).toISOString(),
+							tokenFingerprint: tokenInfo.fingerprint,
+							...(tokenInfo.setBy && { setBy: tokenInfo.setBy }),
 							rateLimit: rl || null,
 							...(warning && { warning }),
 							message: warning || "Token is set. REST API tools are available.",
@@ -5978,6 +6430,16 @@ export async function main() {
 	// orphan that keeps a bridge port busy
 	process.stdin.on("end", () => void shutdown("stdin end"));
 	process.stdin.on("close", () => void shutdown("stdin closed"));
+
+	registerReadEverythingTools({
+		server,
+		getConnector: (k) => getConnector(bridge, k),
+		resolveFileKey,
+		decorateFor: (k) => routedCache("read-everything", {}, k).decorate,
+		toolResult,
+		dataDir: DATA_DIR,
+		targetFileSchema: TARGET_FILE_SCHEMA,
+	});
 
 	const transport = new StdioServerTransport();
 	transport.onclose = () => void shutdown("transport closed");
