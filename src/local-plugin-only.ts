@@ -174,16 +174,14 @@ const DATA_OUTPUT_SCHEMA = {
 		.enum(["inline", "file"])
 		.optional()
 		.describe(
-			"inline (default): response guard applies (80 KB). file: the COMPLETE unguarded JSON is written to ~/.fmcp/data/ and only {filePath, sizeKB, summary} is returned. Retention: on each write, files in that folder older than 24 h are deleted and the folder is kept under 500 MB (oldest first); nothing outside it is touched.",
+			"inline (default): guarded to 80 KB. file: the COMPLETE JSON is saved to ~/.fmcp/data/; returns {filePath, sizeKB, summary} (files older than 24 h are purged; folder capped at 500 MB).",
 		),
 	maxKB: z
 		.number()
 		.min(1)
 		.max(250)
 		.optional()
-		.describe(
-			"Inline response size limit in KB (default 80, max 250). Raise it to receive more in one response.",
-		),
+		.describe("Inline limit in KB (default 80, max 250)."),
 };
 
 /**
@@ -375,18 +373,15 @@ function safeToolHandler<T>(
 	};
 }
 
+/** Ortak hedef-dosya açıklamaları: tools/list'te her araçta tekrar eder, bu yüzden kısa tutulur. */
+const FIGMA_URL_DESC = "Target file URL.";
+const FILE_KEY_DESC =
+	"Target file key; required for writes when several files are connected.";
+
 /** v1.10.0: shared routing params — every bridge tool can target a specific connected file. */
 const TARGET_FILE_SCHEMA = {
-	figmaUrl: z
-		.string()
-		.optional()
-		.describe("Figma file URL; routes the call to that connected file."),
-	fileKey: z
-		.string()
-		.optional()
-		.describe(
-			"Target a specific connected file (required for writes when several files are connected).",
-		),
+	figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+	fileKey: z.string().optional().describe(FILE_KEY_DESC),
 };
 type TargetFile = { figmaUrl?: string; fileKey?: string };
 
@@ -530,7 +525,7 @@ export async function main() {
 		"figma_list_connected_files",
 		{
 			description:
-				"List all currently connected Figma/FigJam plugin instances (Figma Desktop, FigJam browser, Figma browser). Returns fileKey, fileName, and connection time for each. Use when multiple windows or agents are active. Pass the returned fileKey (or a Figma/FigJam URL via figmaUrl) to other tools to target a specific file.",
+				"List connected Figma/FigJam plugin instances (Desktop and browser): fileKey, fileName, connection time. Use when several windows or agents are active; pass the fileKey (or figmaUrl) to other tools to target one file.",
 			inputSchema: {},
 			annotations: { readOnlyHint: true },
 		},
@@ -561,20 +556,10 @@ export async function main() {
 		"figma_get_file_data",
 		{
 			description:
-				"Get file structure and document tree from the open Figma file. No REST API or token. Use fileKey or figmaUrl to target a specific file when multiple plugins are connected. Defaults to depth=1, verbosity='summary'. Cached 60s (fresh:true skips; hits carry _cache). Large: output:'file' or maxKB (<=250).",
+				"File structure and document tree of the open file. No REST API or token. Defaults to depth=1, verbosity='summary'. Cached 60s (fresh:true skips; hits carry _cache). Large: output:'file' or maxKB (<=250).",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe(
-						"Figma or FigJam file URL; fileKey is extracted from the link for routing.",
-					),
-				fileKey: z
-					.string()
-					.optional()
-					.describe(
-						"Target a specific connected file. Use figma_list_connected_files to see available files.",
-					),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				depth: depthSchema(1),
 				verbosity: z
 					.enum(["summary", "standard", "full"])
@@ -592,9 +577,7 @@ export async function main() {
 				fresh: z
 					.boolean()
 					.optional()
-					.describe(
-						"Skip the 60s cache and read from Figma now (use after manual edits). Cached responses carry _cache:{hit,ageMs}.",
-					),
+					.describe("Skip the 60s cache (use after manual edits)."),
 				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
@@ -708,18 +691,15 @@ export async function main() {
 		"figma_get_design_context",
 		{
 			description:
-				"Design context for a node or whole file: structure + text, layout/visual/typography. Defaults to depth=1, verbosity='summary' for context safety. Pass depth/verbosity explicitly for deeper data. Cached 60s per session (fresh:true skips; cached replies carry _cache). Large result: output:'file' or maxKB (<=250); pruned children keep their ids in _childrenTruncated.",
+				"Design context of a node or the whole file: structure, text, layout/visual/typography. Defaults to depth=1, verbosity='summary'; pass them for deeper data. Cached 60s (fresh:true skips; replies carry _cache). Large: output:'file' or maxKB (<=250); pruned children keep their ids in _childrenTruncated.",
 			inputSchema: {
 				figmaUrl: z
 					.string()
 					.optional()
 					.describe(
-						"Figma or FigJam file URL; fileKey and optional node-id are extracted for routing.",
+						"Target file URL; fileKey and optional node-id are extracted.",
 					),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeId: z.string().optional(),
 				depth: depthSchema(LEGACY_DEFAULTS ? 2 : 1),
 				verbosity: z
@@ -729,9 +709,7 @@ export async function main() {
 				excludeScreenshot: z
 					.boolean()
 					.optional()
-					.describe(
-						"Reserved for future use; plugin currently does not embed screenshots in design_context.",
-					),
+					.describe("Reserved; has no effect."),
 				includeLayout: z.boolean().optional(),
 				includeVisual: z.boolean().optional(),
 				includeTypography: z.boolean().optional(),
@@ -744,9 +722,7 @@ export async function main() {
 				fresh: z
 					.boolean()
 					.optional()
-					.describe(
-						"Skip the 60s cache and read from Figma now (use after manual edits). Cached responses carry _cache:{hit,ageMs}.",
-					),
+					.describe("Skip the 60s cache (use after manual edits)."),
 				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
@@ -887,16 +863,10 @@ export async function main() {
 		"figma_get_variables",
 		{
 			description:
-				"Get design tokens and variables from the open Figma file. No REST API or token. Use fileKey or figmaUrl to target a specific file when multiple plugins are connected.",
+				"Get design tokens and variables from the open Figma file. No REST API or token.",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				verbosity: z
 					.enum(["inventory", "summary", "standard", "full"])
 					.optional()
@@ -970,17 +940,10 @@ export async function main() {
 	server.registerTool(
 		"figma_get_component",
 		{
-			description:
-				"Get component metadata by node ID from the open Figma file. No REST API. Use fileKey or figmaUrl to target a specific file.",
+			description: "Get component metadata by node ID. No REST API.",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeId: z.string(),
 			},
 			annotations: { readOnlyHint: true },
@@ -1008,17 +971,10 @@ export async function main() {
 	server.registerTool(
 		"figma_get_styles",
 		{
-			description:
-				"Get local paint, text, and effect styles from the open Figma file. No REST API. Use fileKey or figmaUrl to target a specific file.",
+			description: "Get local paint, text, and effect styles. No REST API.",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				verbosity: z.enum(["summary", "full"]).optional().default("summary"),
 			},
 			annotations: { readOnlyHint: true },
@@ -1049,43 +1005,30 @@ export async function main() {
 		"figma_execute",
 		{
 			description:
-				"Run JavaScript in the Figma plugin context. Full Plugin API available. Use fileKey or figmaUrl to target a specific file. " +
-				"v1.8.1+: Static analysis detects design-system discipline violations (hardcoded colors, missing token bindings, no-instance usage, hardcoded typography). " +
-				"SEVERE warnings are promoted to the top of the response as _designSystemViolations — Claude must read and self-correct. " +
-				"Also detects gotchas: FILL/ABSOLUTE before appendChild, sync API usage, missing loadFontAsync, sync currentPage assignment. " +
-				"For component instances: use setProperties({...}), NOT findAll(TEXT). " +
-				"v1.9.6+: Post-execute scan — eğer kod `return { createdNodeIds: [...] }` veya `nodeIds`/`ids`/`frameId`/`rootId`/`nodeId` döndürürse " +
-				"plugin oluşturulan node'ları otomatik tarar, unbound fill/padding/radius/text-style varsa response'a `_POST_EXECUTE_SCAN_BLOCKING: true` ve " +
-				"`_postExecuteViolations` alanı ekler. Bu flag varsa execute geçersiz sayılır — kodu düzelt (setBoundVariable/setTextStyleIdAsync ekle) ve tekrar çalıştır.",
+				"Run JavaScript in the Figma plugin context (full Plugin API). Static analysis flags design-system violations (hardcoded colors, missing token bindings, no-instance usage, hardcoded typography); SEVERE ones are promoted to the top of the response as _designSystemViolations — read and self-correct. Also flags gotchas: FILL/ABSOLUTE before appendChild, sync API usage, missing loadFontAsync, sync currentPage assignment. For component instances use setProperties({...}), NOT findAll(TEXT). Çalıştırma sonrası tarama: kod `return { createdNodeIds: [...] }` (ya da nodeIds/ids/frameId/rootId/nodeId) döndürürse oluşturulan node'lar taranır; bağlanmamış fill/padding/radius/text-style varsa yanıta `_POST_EXECUTE_SCAN_BLOCKING: true` ve `_postExecuteViolations` eklenir. Bu flag varsa execute geçersizdir: kodu düzelt (setBoundVariable/setTextStyleIdAsync) ve tekrar çalıştır.",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				code: z.string(),
 				timeout: z
 					.number()
 					.optional()
 					.describe(
-						"ms. Default 15000; 30000 when the code mutates the document or imports from a library. Accepted range 3000-30000 (values outside are clamped and the clamp is reported in _metrics.timeoutRequested).",
+						"ms. Default 15000; 30000 when the code mutates the document or imports from a library. Range 3000-30000 (clamped; reported in _metrics.timeoutRequested).",
 					),
 				...DATA_OUTPUT_SCHEMA,
 				output: z
 					.enum(["inline", "file"])
 					.optional()
 					.describe(
-						"inline (default): the full result is returned, no size cut. file: the COMPLETE JSON is written to ~/.fmcp/data/ and only {filePath, sizeKB, summary} is returned (files older than 24 h are deleted on later writes; folder capped at 500 MB).",
+						"inline (default): full result, no size cut. file: COMPLETE JSON written to ~/.fmcp/data/; returns {filePath, sizeKB, summary} (files older than 24 h deleted on later writes; folder capped at 500 MB).",
 					),
 				maxKB: z
 					.number()
 					.positive()
 					.optional()
 					.describe(
-						"Optional. By default the result is returned in full at any size (no server-side cut). Pass maxKB only to CUT the result to that many KB; it never returns more. For the complete result of a large read use output:'file'.",
+						"Optional. Default: full result, no cut. Pass only to CUT the result to this many KB; for a complete large result use output:'file'.",
 					),
 			},
 			annotations: { destructiveHint: true },
@@ -1445,30 +1388,17 @@ export async function main() {
 		"figma_clone_screen_to_device",
 		{
 			description:
-				"⚠️ NARROW USE CASE — Device migration ONLY. Clone a Figma screen to a target device " +
-				"dimension, preserving library instances, bound variables, and auto-layout. " +
-				"USE ONLY WHEN: same design system + same layout structure + only screen size changes. " +
-				"DO NOT USE FOR: creating alternatives, variations, or new designs — these REQUIRE " +
-				"building from scratch with figma_execute following the generate-figma-screen SKILL " +
-				"Step 5 pattern (search_assets → instantiate_component → setBoundVariable → auto-layout FILL). " +
-				"Clone copies benchmark's EXISTING mistakes (hardcoded rectangles, missing token bindings, " +
-				"non-responsive layouts). Benchmark is INSPIRATION, not a copy source for variations. " +
-				"If the user says 'alternatif', 'varyasyon', 'farklı', 'yeni', 'tasarla' — USE figma_execute + Step 5, NOT this tool. " +
-				"Device presets: iPhone 17, iPhone 16 Pro Max, Android Compact, iPad Pro 11, Desktop, " +
-				"and more. Custom: 'WxH' format.",
+				"Device migration ONLY: clone a screen to a target device size, keeping library instances, bound variables and auto-layout. USE ONLY when design system and layout stay the same and only the screen size changes. NOT for alternatives, variations or new designs ('alternatif', 'varyasyon', 'farklı', 'yeni', 'tasarla'): build those from scratch with figma_execute following the generate-figma-screen SKILL Step 5 (search_assets → instantiate_component → setBoundVariable → auto-layout FILL); a clone copies the source's existing mistakes. Presets: iPhone 17, iPhone 16 Pro Max, Android Compact, iPad Pro 11, Desktop, more; custom 'WxH'.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				sourceNodeId: z
 					.string()
 					.describe("Node ID of the source screen to clone (e.g. '12:345')"),
 				targetDevice: z
 					.string()
 					.describe(
-						"Device preset name (e.g. 'iPhone 17', 'Android Compact') or custom 'WxH' (e.g. '1200x800')",
+						"Preset name (e.g. 'iPhone 17') or custom 'WxH' (e.g. '1200x800')",
 					),
 				newName: z
 					.string()
@@ -1542,19 +1472,10 @@ export async function main() {
 		"figma_validate_screen",
 		{
 			description:
-				"Validate a screen against design-system discipline criteria. Returns a compliance score (0-100) " +
-				"across 3 dimensions: instance coverage (library usage), token binding coverage (bound variables), " +
-				"and auto-layout coverage. Use this AFTER creating a screen to verify DS compliance. " +
-				"If score < minScore, Claude should delete the screen and rebuild it using DS components + token bindings. " +
-				"v1.9.4: `breakdown` now always includes `coverage` (granular fills/paddings/radius/itemSpacing/textStyle bind ratios) + `overflow` (root auto-layout overflow). " +
-				"For hardcoded samples + primitive fallback list, use figma_scan_ds_compliance instead. " +
-				"Read-only — never mutates the file.",
+				"Validate a screen against design-system discipline: compliance score (0-100) over instance coverage, token binding coverage and auto-layout coverage. Run AFTER creating a screen; if score < minScore, delete the screen and rebuild it with DS components + token bindings. `breakdown` includes `coverage` (fills/paddings/radius/itemSpacing/textStyle bind ratios) and `overflow` (root auto-layout overflow). For hardcoded samples + primitive fallback list use figma_scan_ds_compliance. Read-only.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeId: z.string().describe("Node ID of the screen to validate"),
 				expectedDs: z
 					.string()
@@ -1569,7 +1490,7 @@ export async function main() {
 					.optional()
 					.default(80)
 					.describe(
-						"Minimum acceptable score (0-100). Below this, the screen is considered non-compliant.",
+						"Minimum score (0-100); below it the screen is non-compliant.",
 					),
 				...DATA_OUTPUT_SCHEMA,
 			},
@@ -1617,22 +1538,10 @@ export async function main() {
 		"figma_scan_ds_compliance",
 		{
 			description:
-				"v1.9.4: FINAL GATE — Full DS compliance scan for a completed screen. " +
-				"Returns the same score + breakdown as figma_validate_screen PLUS: " +
-				"(1) `coverage` = granular bind percentages (fills/paddings/radius/itemSpacing/textStyle/textColor/strokes), " +
-				"(2) `samples.hardcodedHex` = up to 8 nodes with hardcoded SOLID colors, " +
-				"(3) `samples.hardcodedFontSize` = up to 8 text nodes with hardcoded fontSize (no textStyleId), " +
-				"(4) `samples.primitiveFrames` = up to 8 frames that should have been DS component instances, " +
-				"(5) `overflow` = root auto-layout overflow analysis (frameSize vs contentSize). " +
-				"If `passed: false`, Claude MUST fix listed violations before presenting the screen as complete. " +
-				"Threshold 85 default (stricter than validate_screen's 80) because this flags granular gaps. " +
-				"Read-only — never mutates the file.",
+				"FINAL GATE: full DS compliance scan of a completed screen. Same score + breakdown as figma_validate_screen PLUS: `coverage` (bind % for fills/paddings/radius/itemSpacing/textStyle/textColor/strokes), `samples.hardcodedHex` (up to 8 nodes with hardcoded SOLID colors), `samples.hardcodedFontSize` (up to 8 text nodes with hardcoded fontSize, no textStyleId), `samples.primitiveFrames` (up to 8 frames that should be DS component instances), `overflow` (root auto-layout frameSize vs contentSize). If `passed: false`, fix the listed violations before presenting the screen as complete. Default threshold 85 (validate_screen: 80). Read-only.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeId: z.string().describe("Node ID of the completed screen to audit"),
 				threshold: z
 					.number()
@@ -1641,7 +1550,7 @@ export async function main() {
 					.optional()
 					.default(85)
 					.describe(
-						"Pass threshold (0-100). Default 85. Below this, screen is non-compliant and must be fixed.",
+						"Pass threshold (0-100, default 85); below it the screen must be fixed.",
 					),
 				expectedDs: z
 					.string()
@@ -1691,37 +1600,32 @@ export async function main() {
 		"figma_create_mini_ds",
 		{
 			description:
-				"v1.9.7: Boş Figma dosyası için minimal Design System oluştur. " +
-				"Tek tool çağrısı ile 12 color variable + 8 sizing variable (spacing + radius) + 3 text style + Button/Input/Card component'leri kurar. " +
-				"Kullanıcı 'Blank File 4-option dialog'da (b) Mini DS seçerse çağır. " +
-				"Parametreler opsiyonel: primaryColor (default '#1464FF'), fontFamily (default 'Inter'), name (default 'Mini DS'), includeComponents (default true). " +
-				"Sonuç: { success, dsName, variableCollectionIds, textStyleIds, componentIds, summary } — sonrasında figma_execute ile ekran kurulabilir.",
+				"Boş Figma dosyası için minimal Design System kurar: 12 color variable + 8 sizing variable (spacing + radius), 3 text style, Button/Input/Card component'leri. Kullanıcı 'Blank File 4-option dialog'da (b) Mini DS seçerse çağır. Sonuç: { success, dsName, variableCollectionIds, textStyleIds, componentIds, summary }; sonra figma_execute ile ekran kurulabilir.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				primaryColor: z
 					.string()
 					.optional()
 					.default("#1464FF")
-					.describe("Primary brand color (hex). Default mavi."),
+					.describe("Primary brand color (hex), default '#1464FF'."),
 				fontFamily: z
 					.string()
 					.optional()
 					.default("Inter")
-					.describe("Font family for text styles. Default Inter."),
+					.describe("Font family for text styles, default 'Inter'."),
 				name: z
 					.string()
 					.optional()
 					.default("Mini DS")
-					.describe("DS name prefix."),
+					.describe("DS name prefix, default 'Mini DS'."),
 				includeComponents: z
 					.boolean()
 					.optional()
 					.default(true)
-					.describe("Button/Input/Card component'lerini dahil et."),
+					.describe(
+						"Button/Input/Card component'lerini dahil et (default true).",
+					),
 			},
 			annotations: { destructiveHint: true },
 		},
@@ -1773,21 +1677,10 @@ export async function main() {
 		"figma_capture_screenshot",
 		{
 			description:
-				"v1.9.5: 4 returnMode ile screenshot. Default 'file' (dosyaya yazar, base64 context'te YOK). " +
-				"'summary' screenshot çekmeden metadata özeti (planlama için), " +
-				"'regions' büyük ekranları children/slices olarak parçalar, " +
-				"'base64' eski davranış (opt-in, ~30K token maliyetli). " +
-				"Context-aware fallback: >%80 context kullanımında base64/file → summary'ye otomatik düşer. " +
-				"Karar ağacı: planlama→summary, teslimat→file, scroll'lu ekran→regions, son çare→base64.",
+				"4 returnMode ile screenshot. Default 'file' (dosyaya yazar, base64 context'te YOK); 'summary' screenshot çekmeden metadata özeti; 'regions' büyük ekranı children/slices parçalar; 'base64' eski davranış (opt-in, ~30K token). >%80 context kullanımında base64/file otomatik summary'ye düşer. Karar ağacı: planlama→summary, teslimat→file, scroll'lu ekran→regions, son çare→base64.",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeId: z.string().optional(),
 				format: z
 					.enum(["PNG", "JPG"])
@@ -1808,16 +1701,13 @@ export async function main() {
 					.enum(["file", "base64", "summary", "regions"])
 					.optional()
 					.default("file")
-					.describe(
-						"v1.9.5 method: 'file' (default, disk + filePath), 'base64' (legacy, context'e dahil), " +
-							"'summary' (metadata-only, screenshotsuz), 'regions' (parçalı — children veya slices).",
-					),
+					.describe("Capture mode, default 'file'."),
 				regionStrategy: z
 					.enum(["children", "slices"])
 					.optional()
 					.default("children")
 					.describe(
-						"returnMode='regions' için: 'children' = node'un top-level child'ları ayrı ayrı, 'slices' = dikey slice'lar.",
+						"regions için: 'children' = top-level child'lar ayrı, 'slices' = dikey slice'lar.",
 					),
 				maxRegions: z
 					.number()
@@ -1921,16 +1811,10 @@ export async function main() {
 		"figma_set_instance_properties",
 		{
 			description:
-				"Set component instance properties (TEXT, BOOLEAN, VARIANT, etc.). Use fileKey or figmaUrl to target a specific file.",
+				"Set component instance properties (TEXT, BOOLEAN, VARIANT, etc.).",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeId: z.string(),
 				properties: z.record(z.string(), z.union([z.string(), z.boolean()])),
 			},
@@ -2215,16 +2099,10 @@ export async function main() {
 		"figma_get_design_system_summary",
 		{
 			description:
-				"Get a compact overview: variable collection names and component counts. Minimal tokens. Use fileKey or figmaUrl to target a specific file. PRE-FLIGHT (v1.9.8+ MUTLAK): BEFORE calling, read .claude/design-systems/active-ds.md + ~/.claude/data/fcm-ds/active.md first. If DS identity is already known from state, DO NOT call this tool on an empty target file just to 'check DS existence' — use the cache.",
+				"Compact overview: variable collection names and component counts (minimal tokens). PRE-FLIGHT (MUTLAK): FIRST read .claude/design-systems/active-ds.md + ~/.claude/data/fcm-ds/active.md. If the DS identity is already known, do NOT call this on an empty target file just to 'check DS existence': use the cache.",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				currentPageOnly: z.boolean().optional().default(true),
 				limit: z.number().min(0).optional(),
 			},
@@ -2343,16 +2221,10 @@ export async function main() {
 		"figma_search_components",
 		{
 			description:
-				"Search local components by name. Returns nodeIds and names. No REST API. Use fileKey or figmaUrl to target a specific file.",
+				"Search local components by name. Returns nodeIds and names. No REST API.",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				query: z.string().optional(),
 				currentPageOnly: z.boolean().optional().default(true),
 				limit: z.number().min(0).optional(),
@@ -2446,9 +2318,7 @@ export async function main() {
 		"figma_instantiate_component",
 		{
 			description:
-				"Create a component instance. Use componentKey from figma_search_components, figma_search_assets, or REST API. " +
-				"Supports library components (importComponentByKeyAsync) and local components (by nodeId). " +
-				"After creation: use overrides with setProperties({...}) for component properties — do NOT use findAll(TEXT) to modify instance text.",
+				"Create a component instance. componentKey comes from figma_search_components, figma_search_assets or REST API; supports library (importComponentByKeyAsync) and local (by nodeId) components. Afterwards use overrides with setProperties({...}); do NOT use findAll(TEXT) to modify instance text.",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				componentKey: z.string(),
@@ -2508,14 +2378,11 @@ export async function main() {
 		"figma_get_console_logs",
 		{
 			description:
-				"Get plugin console logs (log/warn/error) from the F-MCP plugin buffer. No CDP. Limit default 50. Use fileKey or figmaUrl to target a specific file when multiple plugins are connected.",
+				"Get plugin console logs (log/warn/error) from the F-MCP plugin buffer. No CDP. Limit default 50.",
 			inputSchema: {
 				limit: z.number().min(1).max(200).optional().default(50),
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -2674,7 +2541,7 @@ export async function main() {
 		"figma_get_component_image",
 		{
 			description:
-				"Get screenshot of a node (component/frame). Returns base64 image. Defaults to JPG@1x q70 (v1.8.0 context-safe). Use fileKey or figmaUrl to target a specific file when multiple plugins are connected.",
+				"Screenshot of a node (component/frame) as base64. Defaults to JPG@1x q70 (context-safe).",
 			inputSchema: {
 				nodeId: z.string(),
 				scale: z
@@ -2688,11 +2555,8 @@ export async function main() {
 					.optional()
 					.default(LEGACY_DEFAULTS ? "PNG" : "JPG"),
 				jpegQuality: z.number().min(30).max(100).optional().default(70),
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
@@ -2736,7 +2600,7 @@ export async function main() {
 		"figma_get_component_for_development",
 		{
 			description:
-				"Get component metadata plus base64 screenshot in one call. For design-to-code workflows. Defaults to JPG@1x q70 (v1.8.0 context-safe).",
+				"Component metadata plus base64 screenshot in one call, for design-to-code. Defaults to JPG@1x q70 (context-safe).",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				nodeId: z.string(),
@@ -2802,20 +2666,10 @@ export async function main() {
 		"figma_extract_contract",
 		{
 			description:
-				"Extract a complete design contract JSON spec from a COMPONENT_SET (or a COMPONENT/INSTANCE inside one). " +
-				"Reads props (componentPropertyDefinitions with boolean-like variant + state normalization), anatomy " +
-				"(default variant tree with token bindings mapped to CSS properties), variantOverrides (token diffs of " +
-				"every variant value vs the default variant), resolvedTokens (per-mode values with alias chains), " +
-				"baseSpecs (raw measurements) and a11y contrast pairs (WCAG AA/AAA per mode). " +
-				"nodeId omitted → current Figma selection. DS-agnostic; no REST API. " +
-				"Returns { success, contract, report } — contract status is 'draft', anchors.code needs manual verification. " +
-				"Use for design-to-code handoff, DS documentation, or as the source of truth for component codegen.",
+				"Extract a design contract JSON spec from a COMPONENT_SET (or a COMPONENT/INSTANCE inside one): props (componentPropertyDefinitions, boolean-like variant + state normalization), anatomy (default variant tree, token bindings mapped to CSS properties), variantOverrides (token diffs vs the default variant), resolvedTokens (per-mode values with alias chains), baseSpecs (raw measurements), a11y contrast pairs (WCAG AA/AAA per mode). nodeId omitted → current selection. DS-agnostic, no REST API. Returns { success, contract, report }; contract status is 'draft', anchors.code needs manual verification.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeId: z
 					.string()
 					.optional()
@@ -3138,7 +2992,7 @@ export async function main() {
 		"figma_check_design_parity",
 		{
 			description:
-				'Compare Figma design tokens (variables + styles) with code-side tokens. Critical for design-code gap analysis. Returns matching, inFigmaOnly, inCodeOnly, and divergent (same name, different value). Optional codeTokens: JSON string of expected tokens, e.g. {"primary": "#0066cc", "spacing.md": 16} or {"primary": {"value": "#0066cc"}}. Variables are compared in ONE mode (default: the default mode of each collection); aliases are followed to the concrete value (aliasChain lists the variables followed). The reply names comparedMode and otherModes — pass mode (name or id, e.g. "Dark") to compare another.',
+				'Compare Figma tokens (variables + styles) with code-side tokens. Returns matching, inFigmaOnly, inCodeOnly and divergent (same name, different value). Optional codeTokens: JSON string, e.g. {"primary": "#0066cc", "spacing.md": 16} or {"primary": {"value": "#0066cc"}}. Variables are compared in ONE mode (default: each collection\'s default mode); aliases are followed to the concrete value (aliasChain lists them). The reply names comparedMode and otherModes; pass mode (name or id, e.g. "Dark") to compare another.',
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				codeTokens: z.string().optional(),
@@ -3426,14 +3280,11 @@ export async function main() {
 		"figma_get_token_browser",
 		{
 			description:
-				"Token Browser: hierarchical view of design tokens for browsing. Returns variable collections with variables and modes, plus paint and text styles. Use for exploring and auditing tokens in the open Figma file. No REST API. Use fileKey or figmaUrl to target a specific file when multiple plugins are connected.",
+				"Hierarchical token view: variable collections with variables and modes, plus paint and text styles. For exploring and auditing tokens. No REST API.",
 			inputSchema: {
 				verbosity: z.enum(["summary", "full"]).optional().default("summary"),
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 			},
 			annotations: { readOnlyHint: true },
 		},
@@ -3672,9 +3523,7 @@ export async function main() {
 		"figma_create_frame",
 		{
 			description:
-				"Create a new frame node with optional auto-layout. Returns the created node ID. " +
-				"v1.8.0: defaults to layoutMode='VERTICAL' with paddingTop/Bottom=16, paddingLeft/Right=16, itemSpacing=12, " +
-				"primaryAxisSizingMode='AUTO', counterAxisSizingMode='AUTO'. Pass layoutMode='NONE' for legacy free-form frames.",
+				"Create a frame with optional auto-layout; returns the node ID. Defaults: layoutMode='VERTICAL', paddings 16, itemSpacing=12, primaryAxisSizingMode='AUTO', counterAxisSizingMode='AUTO'. Pass layoutMode='NONE' for free-form frames.",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				name: z.string().optional().default("Frame").describe("Frame name"),
@@ -3690,9 +3539,7 @@ export async function main() {
 				fillColor: z
 					.string()
 					.optional()
-					.describe(
-						"Hex color e.g. '#ffffff'. DEPRECATED — prefer fillVariableKey for DS token binding (v1.8.1+).",
-					),
+					.describe("Hex color. DEPRECATED: prefer fillVariableKey."),
 				parentId: z
 					.string()
 					.optional()
@@ -3703,7 +3550,7 @@ export async function main() {
 					.optional()
 					.default("VERTICAL")
 					.describe(
-						"Auto-layout direction. VERTICAL by default; pass 'NONE' for free-form frames. GRID creates a grid layout: itemSpacing becomes the row and column gap; axis alignment and wrap are ignored.",
+						"Auto-layout direction (default VERTICAL); 'NONE' = free-form. GRID: itemSpacing is the row and column gap; axis alignment and wrap are ignored.",
 					),
 				paddingTop: z.number().optional().default(16),
 				paddingBottom: z.number().optional().default(16),
@@ -3857,9 +3704,7 @@ export async function main() {
 		"figma_create_text",
 		{
 			description:
-				"Create a new text node on the current page. Returns the created node ID. " +
-				"IMPORTANT: fontFamily defaults to 'Inter' — if using a design system with a custom font (e.g. 'YourBrandFont'), specify the DS font from active-ds.md. " +
-				"For DS text with proper token binding, prefer figma_execute with importStyleByKeyAsync + setTextStyleIdAsync instead.",
+				"Create a text node on the current page; returns the node ID. fontFamily defaults to 'Inter': with a custom-font design system pass the DS font (active-ds.md). For DS text with token binding prefer figma_execute with importStyleByKeyAsync + setTextStyleIdAsync.",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				text: z.string().describe("Text content"),
@@ -3875,7 +3720,7 @@ export async function main() {
 					.optional()
 					.default("Inter")
 					.describe(
-						"Font family — defaults to Inter. Specify DS font from active-ds.md if using a design system.",
+						"Font family (default 'Inter'); pass the DS font when using a design system.",
 					),
 				fontStyle: z.string().optional().default("Regular"),
 				fillColor: z
@@ -4052,10 +3897,7 @@ export async function main() {
 		"figma_export_nodes",
 		{
 			description:
-				"Export one or multiple nodes as SVG, PNG, JPG, or PDF. Returns base64-encoded data for each node. " +
-				"Supports batch export (up to 50 nodes). No REST API token needed — uses plugin exportAsync. " +
-				"SVG preserves vectors; PNG/JPG are rasterized at configurable scale. " +
-				"v1.8.0: default scale=1 for context safety (was 2). Override for high-DPI exports.",
+				"Export nodes as SVG, PNG, JPG or PDF; base64 data per node (batch up to 50). No REST token (plugin exportAsync). SVG preserves vectors; PNG/JPG rasterize at `scale` (default 1 for context safety; raise for high-DPI).",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				nodeIds: z
@@ -4077,7 +3919,7 @@ export async function main() {
 					.optional()
 					.default("PNG")
 					.describe(
-						"Export format. PNG/SVG/JPG/PDF are the tested set; SVG_STRING/MP4/GIF/WEBM are passed to exportAsync as-is (nodes that cannot export them report a per-node error; SVG_STRING returns the SVG text in each result's `svg` field (no base64; plugins older than 1.10.2 fail every node instead: use SVG); video formats only accept scales 0.5/0.75/1/1.5/2/3/4 and return large inline base64). JSON_REST_V1 is not offered.",
+						"Export format. PNG/SVG/JPG/PDF are the tested set; SVG_STRING/MP4/GIF/WEBM go to exportAsync as-is (nodes that cannot export them report a per-node error). SVG_STRING returns the SVG text in each result's `svg` field (no base64; plugins older than 1.10.2 fail every node: use SVG). Video formats accept only scales 0.5/0.75/1/1.5/2/3/4 and return large inline base64.",
 					),
 				scale: z
 					.number()
@@ -4172,12 +4014,7 @@ export async function main() {
 		"figma_enumerate_library_components",
 		{
 			description:
-				"LIVE enumerate every published COMPONENT and COMPONENT_SET in a library Figma file. " +
-				"REQUIRES the library file to be open in FMCP plugin (see figma_list_connected_files). " +
-				"Returns items: [{name, key, kind, props, parent}]. Kind is authoritative — use " +
-				"importComponentSetByKeyAsync for COMPONENT_SET, importComponentByKeyAsync for COMPONENT. " +
-				"v3.2+ RECOMMENDED path — zero local cache dependency, always fresh as Figma updates. " +
-				"For multi-library DS (e.g. main DS + mobile DS + icons), call once per library file.",
+				"LIVE-enumerate every published COMPONENT and COMPONENT_SET of a library file. REQUIRES the library file open in the FMCP plugin (see figma_list_connected_files). Returns items: [{name, key, kind, props, parent}]; kind is authoritative: importComponentSetByKeyAsync for COMPONENT_SET, importComponentByKeyAsync for COMPONENT. Always fresh, no local cache. For a multi-library DS call once per library file.",
 			inputSchema: {
 				libraryName: z
 					.string()
@@ -4286,12 +4123,7 @@ export async function main() {
 		"figma_enumerate_published_components",
 		{
 			description:
-				"List published COMPONENT + COMPONENT_SET of a library via the Figma REST API. " +
-				"Works WITHOUT the library file being open in plugin — use when the DS library is subscribed in the " +
-				"target file but library tabs aren't open. Requires figma_set_rest_token (one-time). " +
-				"v3.4+ RESPONSE SHAPE: items are compact by default ({name, key, kind}) — descriptions " +
-				"stripped to keep responses <10KB. Pass `filter` to search by name substring; large " +
-				"libraries (1000+ components) REQUIRE filter to avoid context overflow.",
+				"List published COMPONENT + COMPONENT_SET of a library via the Figma REST API; works WITHOUT the library file open in the plugin (use when the library is subscribed in the target file but its tab is not open). Requires figma_set_rest_token (one-time). Items are compact ({name, key, kind}); libraries with 1000+ components REQUIRE `filter` to avoid context overflow.",
 			inputSchema: {
 				libraryFileKey: z
 					.string()
@@ -4488,31 +4320,15 @@ export async function main() {
 		"figma_search_assets",
 		{
 			description:
-				"Search for design system assets in the current Figma file. Returns: " +
-				"(1) team library VARIABLES via figma.teamLibrary API (all enabled libraries), " +
-				"(2) file-local COMPONENTS / COMPONENT_SETS, and " +
-				"(3) v1.8.0+: REMOTE LIBRARY COMPONENTS discovered by scanning existing INSTANCE nodes (returned as 'libraryComponents'). " +
-				"For library components to appear, at least one DS instance must exist in the file — place one manually first if empty. " +
-				"v1.9.8+: When instance scan returns empty, response includes '_restFallbackHint' suggesting figma_rest_api('/v1/files/<LIBRARY_FILE_KEY>/components') as a REST fallback to enumerate library components directly (requires FIGMA_REST_TOKEN env var + library file-key from active.md). " +
-				"Pass currentPageOnly=false to scan all pages for instance discovery. " +
-				"Use the returned componentKey with figma_instantiate_component to place new instances. " +
-				"Pass assetTypes to filter: ['variables'], ['components'], or both (default).",
+				"Search design-system assets in the current file. Returns (1) team library VARIABLES via figma.teamLibrary (all enabled libraries), (2) file-local COMPONENTS / COMPONENT_SETS, (3) REMOTE LIBRARY COMPONENTS found by scanning existing INSTANCE nodes (as 'libraryComponents'); for those at least one DS instance must exist in the file, so place one manually first if it is empty. When the instance scan is empty the response carries '_restFallbackHint' suggesting figma_rest_api('/v1/files/<LIBRARY_FILE_KEY>/components') (needs FIGMA_REST_TOKEN env var + the library file key from active.md). currentPageOnly=false scans all pages for instances. Use the returned componentKey with figma_instantiate_component. assetTypes filters: ['variables'], ['components'], or both (default).",
 			inputSchema: {
-				figmaUrl: z
-					.string()
-					.optional()
-					.describe("Figma or FigJam file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				query: z.string().optional().describe("Search query to filter by name"),
 				assetTypes: z
 					.array(z.string())
 					.optional()
-					.describe(
-						"Asset types to search: 'variables', 'components'. Default: both.",
-					),
+					.describe("'variables' and/or 'components' (default both)."),
 				limit: z
 					.number()
 					.min(1)
@@ -4568,16 +4384,10 @@ export async function main() {
 		"figma_get_code_connect",
 		{
 			description:
-				"Get Code Connect hints for components/instances: documentationLinks, componentKey, name, description. " +
-				"Pass nodeIds for specific nodes, or scanCurrentPage=true to scan the current page for COMPONENT/COMPONENT_SET/INSTANCE nodes. " +
-				"Note: Full Code Connect source map lives in figma.config / Figma CLI; this tool returns plugin-accessible hints only. " +
-				"Use Figma's official MCP get_code_connect_map for native repo paths.",
+				"Code Connect hints for components/instances: documentationLinks, componentKey, name, description. Pass nodeIds, or scanCurrentPage=true to scan the current page for COMPONENT/COMPONENT_SET/INSTANCE nodes. Plugin-accessible hints only; the full source map lives in figma.config / Figma CLI (use Figma's official MCP get_code_connect_map for native repo paths).",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeIds: z
 					.array(z.string())
 					.optional()
@@ -4634,17 +4444,10 @@ export async function main() {
 		"figma_use",
 		{
 			description:
-				"High-level orchestrator that bundles component, token and design-context lookups in one call. " +
-				"intent='component' -> node detail + Code Connect hint. " +
-				"intent='token' -> team library variable search. " +
-				"intent='design_context' -> full bundle (component + hints + tokens). " +
-				"Prefer this before implementing a design to collect all references in a single round-trip.",
+				"Orchestrator bundling component, token and design-context lookups in one call: intent='component' → node detail + Code Connect hint; 'token' → team library variable search; 'design_context' → full bundle (component + hints + tokens). Prefer it before implementing a design to collect all references in one round-trip.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				intent: z
 					.enum(["component", "token", "design_context"])
 					.describe("Lookup mode."),
@@ -4756,17 +4559,10 @@ export async function main() {
 		"figma_get_library_variables",
 		{
 			description:
-				"List variables from team library collections with import keys. " +
-				"Uses figma.teamLibrary API — works in the TARGET file, no need to connect the DS source file. " +
-				"Returns variable name, key (for importVariableByKeyAsync), resolvedType, collection, and library name. " +
-				"Use the returned keys with figma_bind_variable or figma.variables.importVariableByKeyAsync() in figma_execute. " +
-				"PRE-FLIGHT (v1.9.8+ MUTLAK): BEFORE calling, read ~/.claude/data/fcm-ds/<file-key>/tokens.md cache first. If cache exists and <7 days old (per _meta.md), use cache directly — only call this tool on cache miss or stale.",
+				"List variables from team library collections with import keys (figma.teamLibrary; works in the TARGET file, no need to connect the DS source file). Returns variable name, key (for importVariableByKeyAsync), resolvedType, collection and library name. Use the keys with figma_bind_variable or figma.variables.importVariableByKeyAsync() in figma_execute. PRE-FLIGHT (MUTLAK): FIRST read ~/.claude/data/fcm-ds/<file-key>/tokens.md; if the cache exists and is <7 days old (per _meta.md) use it: call this tool only on cache miss or stale.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				query: z
 					.string()
 					.optional()
@@ -4796,7 +4592,7 @@ export async function main() {
 					.boolean()
 					.optional()
 					.describe(
-						"Opt-in: scan every collection and report the exact total (slower, can hit the time budget). Default: stop once the window is filled; a truncated reply then carries totalAtLeast and next.",
+						"Opt-in: scan every collection for the exact total (slower, may hit the time budget). Default: stop once the window is filled; a truncated reply carries totalAtLeast and next.",
 					),
 				fromCollection: z
 					.number()
@@ -4857,17 +4653,10 @@ export async function main() {
 		"figma_bind_variable",
 		{
 			description:
-				"Import a library variable by key and bind it to a node property. " +
-				"For colors: binds to fills or strokes via setBoundVariableForPaint. " +
-				"For spacing/sizing: binds via setBoundVariable (paddingLeft, itemSpacing, cornerRadius, etc.). " +
-				"Get variableKey from figma_get_library_variables. " +
-				"The node's fill/spacing will dynamically update when the DS token changes.",
+				"Import a library variable by key and bind it to a node property. Colors bind to fills or strokes (setBoundVariableForPaint); spacing/sizing via setBoundVariable (paddingLeft, itemSpacing, cornerRadius, etc.). Get variableKey from figma_get_library_variables.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				nodeId: z.string().describe("Target node ID"),
 				variableKey: z
 					.string()
@@ -4927,20 +4716,10 @@ export async function main() {
 		"figma_import_style",
 		{
 			description:
-				"Import a text, paint, effect, or grid style from a team library by key, and optionally apply it to a node. " +
-				"IMPORTANT: This API only imports PUBLISHED LIBRARY styles, NOT local file styles. " +
-				"For local styles, use the *Async setters via figma_execute (await node.setFillStyleIdAsync(id), setStrokeStyleIdAsync, setEffectStyleIdAsync, setTextStyleIdAsync, setGridStyleIdAsync); the plain property setters (fillStyleId etc.) throw under dynamic-page. " +
-				"Get library style keys from .claude/libraries/ cache or REST API: figma_rest_api GET /v1/files/{fileKey}/styles. " +
-				"TEXT styles apply via setTextStyleIdAsync (includes font, size, weight). " +
-				"PAINT styles apply via setFillStyleIdAsync (default) or setStrokeStyleIdAsync (applyTo:'stroke'). " +
-				"EFFECT styles apply via setEffectStyleIdAsync, GRID styles via setGridStyleIdAsync. " +
-				"The reply names appliedAs, or applyNote when the style could not be applied to that node.",
+				"Import a text, paint, effect or grid style from a team library by key, optionally applying it to a node. Imports PUBLISHED LIBRARY styles only, NOT local styles. For local styles use the *Async setters via figma_execute (setFillStyleIdAsync, setStrokeStyleIdAsync, setEffectStyleIdAsync, setTextStyleIdAsync, setGridStyleIdAsync); the plain setters (fillStyleId etc.) throw under dynamic-page. Get library style keys from the .claude/libraries/ cache or figma_rest_api GET /v1/files/{fileKey}/styles. Apply uses the matching set*StyleIdAsync (PAINT: fill by default, applyTo:'stroke' for stroke). The reply names appliedAs, or applyNote when the style could not be applied to that node.",
 			inputSchema: {
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				styleKey: z
 					.string()
 					.describe(
@@ -4993,8 +4772,7 @@ export async function main() {
 		"figma_plugin_diagnostics",
 		{
 			description:
-				"Get diagnostic info about plugin connection health: uptime, connected clients, " +
-				"pending requests, bridge/plugin versions, sibling bridges, memory usage.",
+				"Plugin connection health: uptime, connected clients, pending requests, bridge/plugin versions, sibling bridges, memory usage.",
 			inputSchema: {},
 			annotations: { readOnlyHint: true },
 		},
@@ -5055,10 +4833,7 @@ export async function main() {
 		"figma_set_port",
 		{
 			description:
-				"Change the WebSocket bridge port at runtime. Stops the current bridge and restarts on the new port. " +
-				"Use when the default port is busy (e.g. another AI tool holds it). " +
-				"After calling this, the Figma plugin must reconnect to the new port. " +
-				"Valid range: 5454–5470.",
+				"Change the WebSocket bridge port at runtime (stops and restarts the bridge). Use when the default port is busy; the Figma plugin must then reconnect. Valid range: 5454–5470.",
 			inputSchema: {
 				port: z
 					.number()
@@ -5137,9 +4912,7 @@ export async function main() {
 		"figma_set_rest_token",
 		{
 			description:
-				"Set Figma REST API token for REST API calls (export, comments, version history, etc.). " +
-				"Token is stored in memory only — never written to disk. Cleared on restart. " +
-				"Get a token from Figma → Settings → Personal access tokens (max 90 days).",
+				"Set the Figma REST API token (export, comments, version history, etc.). Stored in memory only, never written to disk; cleared on restart. Get one from Figma → Settings → Personal access tokens (max 90 days).",
 			inputSchema: {
 				token: z.string().describe("Figma personal access token (figd_...)"),
 			},
@@ -5251,10 +5024,7 @@ export async function main() {
 		"figma_rest_api",
 		{
 			description:
-				"Call Figma REST API directly. Requires a token set via figma_set_rest_token. " +
-				"Use for: file export (SVG/PNG), comments, version history, team/project listing, " +
-				"image fills, and anything not available through the plugin bridge. " +
-				"Endpoint examples: GET /v1/files/:fileKey, GET /v1/images/:fileKey, GET /v1/files/:fileKey/comments",
+				"Call the Figma REST API directly (needs a token from figma_set_rest_token). For file export (SVG/PNG), comments, version history, team/project listing, image fills and anything the plugin bridge lacks. Examples: GET /v1/files/:fileKey, GET /v1/images/:fileKey, GET /v1/files/:fileKey/comments",
 			inputSchema: {
 				endpoint: z
 					.string()
@@ -5517,14 +5287,7 @@ export async function main() {
 		"figma_create_prototype_connection",
 		{
 			description:
-				"Create a prototype reaction between two nodes (source -> destination). " +
-				"Maps Figma Prototype panel: trigger (On click/hover/press/drag, After delay, Mouse events, Key/gamepad) + " +
-				"action (Navigate/Overlay/Swap/Back/Close/Change to/Scroll to/Open link) + " +
-				"transition type (Dissolve/Smart animate/Scroll animate/Move in-out/Push/Slide in-out) with direction (LEFT/RIGHT/TOP/BOTTOM) + " +
-				"easing + duration (ms, converted to seconds internally) + matchLayers (only on DirectionalTransition per Figma schema). " +
-				"Uses Figma Plugin API setReactionsAsync (reactions property is readonly in 2024+ API). " +
-				"Also supports SET_VARIABLE, SET_VARIABLE_MODE, CONDITIONAL and UPDATE_MEDIA_RUNTIME actions (variableId/variableValue, variableCollectionId/variableModeId, conditionalBlocks, mediaAction) and ON_MEDIA_HIT / ON_MEDIA_END triggers. " +
-				"Overlay background/close-on-outside are readonly in Plugin API — configure in Figma UI (Prototype tab -> Advanced -> Overlay).",
+				"Create a prototype reaction (source → destination). Trigger: On click/hover/press/drag, After delay, Mouse events, Key/gamepad, ON_MEDIA_HIT / ON_MEDIA_END. Action: Navigate/Overlay/Swap/Back/Close/Change to/Scroll to/Open link, SET_VARIABLE, SET_VARIABLE_MODE, CONDITIONAL, UPDATE_MEDIA_RUNTIME (params variableId/variableValue, variableCollectionId/variableModeId, conditionalBlocks, mediaAction). Transition: Dissolve/Smart animate/Scroll animate/Move in-out/Push/Slide in-out with direction (LEFT/RIGHT/TOP/BOTTOM), easing, duration (ms, converted to seconds) and matchLayers (DirectionalTransition only). Uses setReactionsAsync. Overlay background/close-on-outside are readonly in the Plugin API: configure them in the Figma UI (Prototype tab -> Advanced -> Overlay).",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				sourceNodeId: z
@@ -5571,7 +5334,7 @@ export async function main() {
 					.number()
 					.optional()
 					.describe(
-						"Seconds — hold-delay for MOUSE_* triggers (e.g. 0.3 = 300ms hover before firing). The Plugin API requires a delay on these triggers, so 0 is sent when omitted.",
+						"Seconds, hold-delay for MOUSE_* triggers (e.g. 0.3). The Plugin API requires one, so 0 is sent when omitted.",
 					),
 				keyCodes: z
 					.array(z.number())
@@ -5608,7 +5371,7 @@ export async function main() {
 					.optional()
 					.default("NAVIGATE")
 					.describe(
-						"BACK action: Figma transition param'ını IGNORE eder ve önceki NAVIGATE'in yönünü otomatik ters uygular (audit'te transition: null görünür, Present modda doğru animasyon oynar).",
+						"BACK: transition yok sayılır; önceki NAVIGATE'in yönü otomatik tersinir (audit'te transition: null görünür).",
 					),
 				url: z.string().optional().describe("Required when action=URL."),
 				openInNewTab: z
@@ -5655,7 +5418,7 @@ export async function main() {
 					])
 					.optional()
 					.describe(
-						"Required when action=UPDATE_MEDIA_RUNTIME. destinationNodeId (optional) is the media node; omit for the node itself.",
+						"Required when action=UPDATE_MEDIA_RUNTIME. destinationNodeId (optional) = media node; omit for the node itself.",
 					),
 				amountToSkip: z
 					.number()
@@ -5704,7 +5467,7 @@ export async function main() {
 					.optional()
 					.default(false)
 					.describe(
-						"DirectionalTransition only (SLIDE_IN/MOVE_IN/PUSH/...) — key is REQUIRED by Figma schema (always injected, value from this param). true = smart layer morph on top of directional transition. INVALID for SMART_ANIMATE (SimpleTransition rejects it).",
+						"DirectionalTransition only (SLIDE_IN/MOVE_IN/PUSH/...); the key is REQUIRED by the Figma schema (always injected from this param). true = smart layer morph. INVALID for SMART_ANIMATE.",
 					),
 				duration: z
 					.number()
@@ -5938,10 +5701,7 @@ export async function main() {
 		"figma_get_prototype_connections",
 		{
 			description:
-				"Read prototype reactions on a node subtree or the whole current page. " +
-				"Read-only audit — returns trigger, action, navigation, destinationId, transition, flowStartingPoints. " +
-				"Uses getReactionsAsync if available, falls back to node.reactions getter. " +
-				"At least one of nodeId or pageScope=true must be provided.",
+				"Read-only audit of prototype reactions on a node subtree or the whole current page: trigger, action, navigation, destinationId, transition, flowStartingPoints. At least one of nodeId or pageScope=true is required.",
 			inputSchema: {
 				nodeId: z
 					.string()
@@ -5955,11 +5715,8 @@ export async function main() {
 						"true: scan the entire current page. Either nodeId or pageScope is required.",
 					),
 				includeFlowStartingPoints: z.boolean().optional().default(true),
-				figmaUrl: z.string().optional().describe("Figma file URL for routing."),
-				fileKey: z
-					.string()
-					.optional()
-					.describe("Target a specific connected file."),
+				figmaUrl: z.string().optional().describe(FIGMA_URL_DESC),
+				fileKey: z.string().optional().describe(FILE_KEY_DESC),
 				...DATA_OUTPUT_SCHEMA,
 			},
 			annotations: { readOnlyHint: true },
@@ -6054,9 +5811,7 @@ export async function main() {
 		"figma_set_flow_starting_point",
 		{
 			description:
-				"Mark a FRAME as a prototype flow starting point (shown in Figma Prototype panel). " +
-				"Uses page.setFlowStartingPointsAsync if available (future API), falls back to direct assignment. " +
-				"Description is stored via pluginData (Figma FlowStartingPoint shape is { nodeId, name } only).",
+				"Mark a FRAME as a prototype flow starting point (Prototype panel). Uses page.setFlowStartingPointsAsync when available, else direct assignment. Description is kept in pluginData (the Figma FlowStartingPoint shape is { nodeId, name } only).",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				nodeId: z
@@ -6124,10 +5879,7 @@ export async function main() {
 		"figma_create_interaction",
 		{
 			description:
-				"Create a variant state-change interaction on an INSTANCE/variant node (hover/press/focus -> variant). " +
-				"Uses reactions API with navigation: CHANGE_TO. Target variant resolved by id or name within the same COMPONENT_SET. " +
-				"Uses getMainComponentAsync for deprecation-safe main component access. " +
-				"Supports INSTANT/DISSOLVE/SMART_ANIMATE/SCROLL_ANIMATE transitions (DirectionalTransition not applicable to variants).",
+				"Create a variant state-change interaction on an INSTANCE/variant node (hover/press/focus → variant) via reactions with navigation: CHANGE_TO. The target variant is resolved by id or name within the same COMPONENT_SET. Transitions: INSTANT/DISSOLVE/SMART_ANIMATE/SCROLL_ANIMATE (DirectionalTransition does not apply to variants).",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				nodeId: z.string().describe("INSTANCE or variant node id."),
@@ -6188,7 +5940,7 @@ export async function main() {
 					.optional()
 					.default("SMART_ANIMATE")
 					.describe(
-						"SMART_ANIMATE inherently matches layers — no explicit matchLayers param needed (Figma schema rejects it).",
+						"SMART_ANIMATE matches layers inherently; matchLayers is rejected by the Figma schema.",
 					),
 				duration: z.number().optional().default(150),
 				easing: z
@@ -6324,12 +6076,7 @@ export async function main() {
 		"figma_set_scroll_behavior",
 		{
 			description:
-				"Set a frame's prototype scroll settings (Figma Prototype panel > Scroll behavior). " +
-				"overflowDirection: NONE/HORIZONTAL/VERTICAL/BOTH, defines the prototype scroll axis; node types FRAME, COMPONENT, INSTANCE, SLOT (COMPONENT_SET has none). " +
-				"numberOfFixedChildren: N = how many children of the scrolling frame are fixed while it scrolls, counted from the top of the layer stack, i.e. the LAST N entries of children (same node types; Plugin API: 'fixed layers are not a per-layer boolean'). " +
-				"scrollBehavior (SCROLLS/FIXED/STICKY_SCROLLS) is NOT a Plugin API property (typings 1.143.0); it is only applied when the node itself exposes it, otherwise the call fails with SCROLL_BEHAVIOR_UNSUPPORTED naming the node type. " +
-				"The reply of numberOfFixedChildren lists fixedChildIds (the topmost = last N children), so the pinned layers can be checked. " +
-				"At least one of overflowDirection, numberOfFixedChildren or scrollBehavior must be provided.",
+				"Set a frame's prototype scroll settings (Prototype panel > Scroll behavior). overflowDirection: NONE/HORIZONTAL/VERTICAL/BOTH, the prototype scroll axis; node types FRAME, COMPONENT, INSTANCE, SLOT (COMPONENT_SET has none). numberOfFixedChildren: N = how many children of the scrolling frame stay fixed while it scrolls, counted from the top of the layer stack, i.e. the LAST N entries of children; the reply lists fixedChildIds. scrollBehavior (SCROLLS/FIXED/STICKY_SCROLLS) is NOT a Plugin API property: it is applied only when the node itself exposes it, otherwise the call fails with SCROLL_BEHAVIOR_UNSUPPORTED naming the node type. At least one of overflowDirection, numberOfFixedChildren or scrollBehavior must be provided.",
 			inputSchema: {
 				...TARGET_FILE_SCHEMA,
 				nodeId: z
