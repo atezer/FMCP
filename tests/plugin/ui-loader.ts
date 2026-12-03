@@ -146,7 +146,7 @@ export function loadUiSim(initial: Record<number, SimBridge> = {}, opts: { black
 	const html = fs.readFileSync(path.resolve(__dirname, "../../f-mcp-plugin/ui.html"), "utf8");
 	const scripts = [...html.matchAll(/<script(?![^>]*\ssrc)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
 	const bridges: Record<number, SimBridge> = { ...initial };
-	const store: { token: { token: string; expiresAt: number } | null; holdAcks: boolean; pendingAcks: Array<() => void> } = { token: null, holdAcks: false, pendingAcks: [] };
+	const store: { token: { token: string; expiresAt: number } | null; holdAcks: boolean; pendingAcks: Array<() => void>; holdGets: boolean; pendingGets: Array<() => void> } = { token: null, holdAcks: false, pendingAcks: [], holdGets: false, pendingGets: [] };
 	const created: { url: string; port: number; ws: any }[] = [];
 	const parentPosted: any[] = [];
 	let now = 0;
@@ -278,7 +278,16 @@ export function loadUiSim(initial: Record<number, SimBridge> = {}, opts: { black
 						if (store.holdAcks) store.pendingAcks.push(ack);
 						else addTimer(ack, 1);
 					} else if (pm.type === "GET_TOKEN")
-					addTimer(() => win.onmessage({ data: { pluginMessage: { type: "TOKEN_CURRENT", token: store.token ? store.token.token : null, expiresAt: store.token ? store.token.expiresAt : 0 } } }), 1);
+					{
+						// the answer reflects the storage at the time of the GET; tests can hold it back (store.holdGets)
+						const snap = store.holdGets ? store.token : undefined;
+						const answer = () => {
+							const cur = snap !== undefined ? snap : store.token;
+							win.onmessage({ data: { pluginMessage: { type: "TOKEN_CURRENT", token: cur ? cur.token : null, expiresAt: cur ? cur.expiresAt : 0 } } });
+						};
+						if (store.holdGets) store.pendingGets.push(answer);
+						else addTimer(answer, 1);
+					}
 			},
 		},
 		fetch: () => Promise.reject(new Error("no network in tests")),

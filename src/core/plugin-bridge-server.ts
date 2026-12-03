@@ -74,6 +74,27 @@ export function pluginReplyError(msg: Record<string, unknown>): Error {
 	return err;
 }
 
+/**
+ * The structured network-failure fields of a thrown Error (networkStalled / api / waitedMs / restFallback),
+ * as a plain object for a tool's error envelope. Empty when the error carries none.
+ */
+export function networkFailureFields(err: unknown): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	if (!err || typeof err !== "object") return out;
+	const e = err as Record<string, unknown>;
+	if (e.networkStalled === true) out.networkStalled = true;
+	if (typeof e.api === "string") out.api = e.api;
+	if (typeof e.waitedMs === "number") out.waitedMs = e.waitedMs;
+	if (typeof e.restFallback === "string") out.restFallback = e.restFallback;
+	return out;
+}
+
+/** JSON body of a tool's error envelope: the message plus the structured network fields of the thrown Error. */
+export function toolErrorBody(err: unknown): Record<string, unknown> {
+	const error = err instanceof Error ? err.message : String(err);
+	return { success: false, error, ...networkFailureFields(err) };
+}
+
 export interface BridgeRequest {
 	id: string;
 	method: string;

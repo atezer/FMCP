@@ -978,7 +978,16 @@
 
         case 'COMPONENT_ERROR':
           var req2 = window.__figmaComponentRequests.get(msg.requestId);
-          if (req2) { req2.reject(new Error(msg.error)); window.__figmaComponentRequests.delete(msg.requestId); }
+          if (req2) {
+            var cerr = new Error(msg.error);
+            // structured network-failure fields travel with the Error (same four as every failed read reply)
+            if (msg.networkStalled === true) cerr.networkStalled = true;
+            if (typeof msg.api === 'string') cerr.api = msg.api;
+            if (typeof msg.waitedMs === 'number') cerr.waitedMs = msg.waitedMs;
+            if (typeof msg.restFallback === 'string') cerr.restFallback = msg.restFallback;
+            req2.reject(cerr);
+            window.__figmaComponentRequests.delete(msg.requestId);
+          }
           break;
 
         case 'ERROR':
@@ -1565,7 +1574,13 @@
     // The deadline keeps a lost acknowledgement from blocking adoption of other windows' changes forever.
     var TOKEN_WRITE_MAX_WAIT_MS = 5000;
     var __tokenWrites = { n: 0, until: 0 };
+    // Counts every write ever started. Each GET_TOKEN remembers the count at send time (FIFO, answers come
+    // back in order): an answer older than a write that started after it is stale even once that write
+    // has been acknowledged.
+    var __tokenWriteEpoch = 0;
+    var __tokenGetEpochs = [];
     function tokenWriteStarted() {
+      __tokenWriteEpoch++;
       __tokenWrites.n++;
       __tokenWrites.until = Date.now() + TOKEN_WRITE_MAX_WAIT_MS;
     }
@@ -1586,7 +1601,10 @@
       var waiter = { ws: ws, timer: null };
       __tokenWaiters.push(waiter);
       waiter.timer = setTimeout(function() { flushTokenWaiter(waiter); }, 1500);
-      try { parent.postMessage({ pluginMessage: { type: 'GET_TOKEN' } }, '*'); } catch (e) { flushTokenWaiter(waiter); }
+      try {
+        parent.postMessage({ pluginMessage: { type: 'GET_TOKEN' } }, '*');
+        __tokenGetEpochs.push(__tokenWriteEpoch);
+      } catch (e) { flushTokenWaiter(waiter); }
     }
 
     function flushTokenWaiter(waiter) {
@@ -1604,6 +1622,12 @@
 
     // Authoritative stored token (answer to GET_TOKEN): adopt what another window did.
     function onTokenCurrent(msg) {
+      var askedAtEpoch = __tokenGetEpochs.length > 0 ? __tokenGetEpochs.shift() : __tokenWriteEpoch;
+      if (askedAtEpoch < __tokenWriteEpoch) {
+        // A save/delete started after this answer was requested (and may already be acknowledged): stale.
+        flushTokenWaiters();
+        return;
+      }
       if (tokenWriteInFlight()) {
         // A save/delete of OURS has not been acknowledged yet: this answer may predate it. Memory is the
         // newest truth now, so do not adopt the stale stored value (it would revive a deleted token or
@@ -1850,6 +1874,17 @@
     // bridge's own reason when it reports one (closeAware: code FMCP_CLOSE_REPLACED); the "died young twice"
     // guess is only for an older bridge that cannot say why it closed.
     function noteDropped(port, closeCode) {
+      // The bridge's own reason wins over the connection's age: a long-lived connection replaced by a newer
+      // window of the same file (4001) must also show the note and back off, or the two windows would
+      // take the file back from each other in a loop.
+      if (__portCloseAware[port] === true && closeCode === FMCP_CLOSE_REPLACED) {
+        if (__stableTimers[port]) { clearTimeout(__stableTimers[port]); __stableTimers[port] = null; }
+        __sharedPorts[port] = true;
+        var rn = Math.max(1, (__shortLived[port] || 0) + 1);
+        __shortLived[port] = rn;
+        scheduleBackoffRetry(port, rn);
+        return true;
+      }
       if (!__stableTimers[port]) return false;
       clearTimeout(__stableTimers[port]);
       __stableTimers[port] = null;
@@ -1861,6 +1896,11 @@
       } else if (n >= 2) {
         __sharedPorts[port] = true;
       }
+      scheduleBackoffRetry(port, n);
+      return true;
+    }
+
+    function scheduleBackoffRetry(port, n) {
       var delay = Math.min(MCP_BACKOFF_MAX_MS, MCP_BACKOFF_BASE_MS * Math.pow(2, n - 1));
       delay = Math.round(delay * (0.8 + Math.random() * 0.4));
       __backoff[port] = true;
@@ -1870,7 +1910,6 @@
         delete __backoff[port];
         sweepPorts();
       }, delay);
-      return true;
     }
 
     function resetBackoff() {

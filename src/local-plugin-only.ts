@@ -16,7 +16,10 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { getConfig } from "./core/config.js";
 import { createChildLogger } from "./core/logger.js";
-import { PluginBridgeServer } from "./core/plugin-bridge-server.js";
+import {
+	PluginBridgeServer,
+	toolErrorBody,
+} from "./core/plugin-bridge-server.js";
 import { PluginBridgeConnector } from "./core/plugin-bridge-connector.js";
 import { parseFigmaUrl } from "./core/figma-url.js";
 import {
@@ -359,12 +362,11 @@ function safeToolHandler<T>(
 		try {
 			return await handler(params);
 		} catch (err) {
-			const msg = err instanceof Error ? err.message : String(err);
 			return {
 				content: [
 					{
 						type: "text" as const,
-						text: JSON.stringify({ success: false, error: msg }),
+						text: JSON.stringify(toolErrorBody(err)),
 					},
 				],
 				isError: true,

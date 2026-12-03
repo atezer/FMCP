@@ -508,26 +508,45 @@ var FMCP_EXTRA_MEMORY_TTL_MS = 120000;
 var FMCP_EXTRA_RESERVED = { type: 1, requestId: 1, success: 1, error: 1 };
 var fmcpRecentExtras = [];
 
+var FMCP_EXTRA_SUBSTRING_MIN = 40;
+
+// Only genuine network stalls are remembered (extra.networkStalled === true): other extras (nodeId, paints ...)
+// are copied by the handlers that own them and must never attach to an unrelated reply.
 function fmcpRememberExtra(message, extra) {
   if (typeof message !== 'string' || message.length < 8 || !extra || typeof extra !== 'object') return;
+  if (extra.networkStalled !== true) return;
   fmcpRecentExtras.push({ message: message, extra: extra, at: Date.now() });
   while (fmcpRecentExtras.length > FMCP_EXTRA_MEMORY_MAX) fmcpRecentExtras.shift();
+}
+
+// A call site that swallows a stall (the request still succeeds) drops the entry so it cannot leak onto a
+// later, unrelated failed reply.
+function fmcpForgetExtra(e) {
+  var extra = e && typeof e === 'object' ? e.fmcpExtra : null;
+  if (!extra) return;
+  for (var i = fmcpRecentExtras.length - 1; i >= 0; i--) {
+    if (fmcpRecentExtras[i].extra === extra) fmcpRecentExtras.splice(i, 1);
+  }
 }
 
 // Merges the remembered fields of the error behind `reply.error` into a failed reply (fields already
 // on the reply win). The matching entry is consumed so one failure is never attributed twice.
 function fmcpAttachFailureExtra(reply) {
-  if (!reply || typeof reply !== 'object' || reply.success !== false || typeof reply.error !== 'string') return reply;
+  if (!reply || typeof reply !== 'object' || typeof reply.error !== 'string') return reply;
+  if (reply.success !== false && !(typeof reply.type === 'string' && /_ERROR$/.test(reply.type))) return reply;
   var now = Date.now();
+  var hit = -1;
+  var hitExact = false;
   for (var i = fmcpRecentExtras.length - 1; i >= 0; i--) {
     var entry = fmcpRecentExtras[i];
-    if (now - entry.at > FMCP_EXTRA_MEMORY_TTL_MS) { fmcpRecentExtras.splice(i, 1); continue; }
-    if (reply.error.indexOf(entry.message) === -1) continue;
-    fmcpRecentExtras.splice(i, 1);
-    for (var k in entry.extra) {
-      if (Object.prototype.hasOwnProperty.call(entry.extra, k) && !FMCP_EXTRA_RESERVED[k] && reply[k] === undefined) reply[k] = entry.extra[k];
-    }
-    break;
+    if (now - entry.at > FMCP_EXTRA_MEMORY_TTL_MS) { fmcpRecentExtras.splice(i, 1); if (hit > i) hit--; continue; }
+    if (reply.error === entry.message) { hit = i; hitExact = true; break; }
+    if (hit === -1 && entry.message.length >= FMCP_EXTRA_SUBSTRING_MIN && reply.error.indexOf(entry.message) !== -1) hit = i;
+  }
+  if (hit === -1) return reply;
+  var found = fmcpRecentExtras.splice(hit, 1)[0];
+  for (var k in found.extra) {
+    if (Object.prototype.hasOwnProperty.call(found.extra, k) && !FMCP_EXTRA_RESERVED[k] && reply[k] === undefined) reply[k] = found.extra[k];
   }
   return reply;
 }
@@ -1400,7 +1419,7 @@ async function fmcpGetImageBytes(msg) {
   var bytes = await fmcpReadBudget(image.getBytesAsync(), FMCP_READ_BUDGETS.getBytes, 'getBytesAsync', msg);
   var size = null;
   var sizeError = null;
-  try { size = await fmcpReadBudget(image.getSizeAsync(), FMCP_READ_BUDGETS.getSize, 'getSizeAsync', msg); } catch (e) { sizeError = e && e.message ? e.message : String(e); }
+  try { size = await fmcpReadBudget(image.getSizeAsync(), FMCP_READ_BUDGETS.getSize, 'getSizeAsync', msg); } catch (e) { fmcpForgetExtra(e); sizeError = e && e.message ? e.message : String(e); }
   var u8 = bytes && typeof bytes.byteLength === 'number' ? new Uint8Array(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength) : new Uint8Array(0);
   var out = {
     imageHash: hash,
@@ -1496,6 +1515,7 @@ async function fmcpReadCategories(req) {
     }
     return { map: map, error: null };
   } catch (e) {
+    fmcpForgetExtra(e);
     return { map: map, error: e && e.message ? e.message : String(e) };
   }
 }
@@ -3260,6 +3280,7 @@ figma.ui.onmessage = async (msg) => {
             }
           }
         } catch (ve) {
+          fmcpForgetExtra(ve);
           out.variableLibraryError = ve && ve.message ? ve.message : String(ve);
         }
         // Additive honesty fields: the 80-result cap is ours, not Figma's.
@@ -5349,6 +5370,7 @@ figma.ui.onmessage = async (msg) => {
               },
             });
           } catch (childErr) {
+            fmcpForgetExtra(childErr);
             regions.push({
               name: child.name,
               nodeId: child.id,
@@ -5491,6 +5513,7 @@ figma.ui.onmessage = async (msg) => {
               byteLength: bytes.length
             };
           } catch (e) {
+            fmcpForgetExtra(e);
             return { nodeId: nodeId, error: e && e.message ? e.message : String(e) };
           }
         })();

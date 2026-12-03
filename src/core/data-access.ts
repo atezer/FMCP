@@ -410,6 +410,9 @@ export async function runComponentSearch(
 		} catch (e) {
 			const limit = p.limit && p.limit > 0 ? Math.floor(p.limit) : 0;
 			if (!isScanTimeout(e) || limit === 0) throw e;
+			// The same stalled loadAllPagesAsync would be awaited again by the limited scan: report the
+			// first failure instead of doubling the wait.
+			if ((e as { api?: unknown }).api === "loadAllPagesAsync") throw e;
 			// Full scan did not finish in time (huge file): previous behaviour, the plugin
 			// stops at offset+limit. Never cached, never claims a total.
 			fallback = true;

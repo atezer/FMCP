@@ -186,3 +186,78 @@ describe("'another window' note follows the bridge's close code (E5)", () => {
 		expect(panel(env)).not.toContain(NOTE);
 	});
 });
+
+describe("review fixes: 4001 on a stable connection, stale TOKEN_CURRENT, COMPONENT_ERROR fields", () => {
+	it("O3: ONE 4001 on a connection that was stable (> 10 s, virtual clock) shows the note and backs off", () => {
+		const env = boot({ 5454: { bridgeVersion: "1.10.3", bridgeInstanceId: A } });
+		env.advance(15000); // stable: the stability timer already fired
+		expect(env.run("__stableTimers[5454]")).toBe(null);
+		const first = sock(env, 5454);
+		first.ws.drop(REPLACED);
+		expect(env.run("!!__sharedPorts[5454]")).toBe(true);
+		expect(panel(env)).toContain(NOTE);
+		expect(env.run("__shortLived[5454]")).toBeGreaterThanOrEqual(1);
+		// the window does not grab the file back at once (the backoff holds the sweep off this port)
+		env.advance(500);
+		expect(sock(env, 5454)).toBeUndefined();
+		env.advance(3000);
+		expect(sock(env, 5454)).toBeDefined();
+	});
+
+	it("O3: a stable connection closing with 1006 shows no note and reconnects as before", () => {
+		const env = boot({ 5454: { bridgeVersion: "1.10.3", bridgeInstanceId: A } });
+		env.advance(15000);
+		sock(env, 5454).ws.drop(1006);
+		expect(env.run("!!__sharedPorts[5454]")).toBe(false);
+		expect(panel(env)).not.toContain(NOTE);
+	});
+
+	it("O3: an older bridge (no id) does not trust 4001 on a stable connection", () => {
+		const env = boot({ 5454: { bridgeVersion: "1.10.1" } });
+		env.advance(15000);
+		sock(env, 5454).ws.drop(REPLACED);
+		expect(env.run("!!__sharedPorts[5454]")).toBe(false);
+	});
+
+	it("K3: a TOKEN_CURRENT(null) requested BEFORE a save but delivered AFTER its acknowledgement is not adopted", () => {
+		const env = boot({ 5454: { bridgeVersion: "1.10.3", bridgeInstanceId: A } });
+		env.store.holdGets = true;
+		// a new welcome sends GET_TOKEN; its answer is held back (storage read before the save)
+		env.bridges[5460] = { bridgeVersion: "1.10.3", bridgeInstanceId: A };
+		env.advance(5200);
+		expect(env.store.pendingGets.length).toBeGreaterThan(0);
+		env.store.holdGets = false;
+		save(env, T1); // SAVE_TOKEN, acknowledged at once: the in-flight guard is already released
+		env.advance(10);
+		expect(env.run("tokenWriteInFlight()")).toBe(false);
+		for (const answer of env.store.pendingGets.splice(0)) answer(); // stale: predates the save
+		expect(env.run("__fmcpCurrentToken")).toBe(T1);
+		expect(env.elements["token-status"].textContent).toBe("Token kayıtlı");
+	});
+
+	it("K3: an answer requested AFTER the save is still adopted (another window's change)", () => {
+		const env = boot({ 5454: { bridgeVersion: "1.10.3", bridgeInstanceId: A } });
+		save(env, T1);
+		env.advance(10);
+		env.store.token = { token: T2, expiresAt: Date.now() + 86400000 }; // another window replaced it
+		env.bridges[5460] = { bridgeVersion: "1.10.3", bridgeInstanceId: A };
+		env.advance(5200);
+		expect(env.run("__fmcpCurrentToken")).toBe(T2);
+	});
+
+	it("K1: COMPONENT_ERROR rejects with an Error that carries the four network fields", () => {
+		const env = boot({});
+		env.run("window.__rejected = null; window.__figmaComponentRequests.set('r1', { resolve: function () {}, reject: function (e) { window.__rejected = e; } });");
+		env.win.onmessage({
+			data: { pluginMessage: { type: "COMPONENT_ERROR", requestId: "r1", error: "Figma did not answer in time: x", networkStalled: true, api: "getNodeByIdAsync", waitedMs: 5000, restFallback: "GET /v1/files/:key/nodes" } },
+		});
+		expect(env.run("window.__rejected instanceof Error")).toBe(true);
+		expect(env.run("JSON.stringify({m: window.__rejected.message, n: window.__rejected.networkStalled, a: window.__rejected.api, w: window.__rejected.waitedMs, r: window.__rejected.restFallback})")).toBe(
+			JSON.stringify({ m: "Figma did not answer in time: x", n: true, a: "getNodeByIdAsync", w: 5000, r: "GET /v1/files/:key/nodes" }),
+		);
+		// a plain error stays plain
+		env.run("window.__rejected = null; window.__figmaComponentRequests.set('r2', { resolve: function () {}, reject: function (e) { window.__rejected = e; } });");
+		env.win.onmessage({ data: { pluginMessage: { type: "COMPONENT_ERROR", requestId: "r2", error: "Node not found" } } });
+		expect(env.run("window.__rejected.networkStalled === undefined && window.__rejected.api === undefined")).toBe(true);
+	});
+});
