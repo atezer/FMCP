@@ -573,6 +573,7 @@ export class PluginBridgeConnector {
 			includeTypography?: boolean;
 			includeCodeReady?: boolean;
 			outputHint?: "react" | "tailwind";
+			deepRead?: boolean;
 		},
 	): Promise<PluginDocumentStructure> {
 		const params: Record<string, unknown> = {
@@ -590,6 +591,7 @@ export class PluginBridgeConnector {
 		if (opts?.includeCodeReady !== undefined)
 			params.includeCodeReady = opts.includeCodeReady;
 		if (opts?.outputHint !== undefined) params.outputHint = opts.outputHint;
+		if (opts?.deepRead === true) params.deepRead = true;
 		return this.bridge.request("getDocumentStructure", params, this.fileKey);
 	}
 
@@ -604,6 +606,7 @@ export class PluginBridgeConnector {
 			includeTypography?: boolean;
 			includeCodeReady?: boolean;
 			outputHint?: "react" | "tailwind";
+			deepRead?: boolean;
 		},
 	): Promise<PluginDocumentStructure> {
 		// v1.8.0: Aligned with MCP tool defaults (depth=1, verbosity=summary)
@@ -624,6 +627,7 @@ export class PluginBridgeConnector {
 		if (opts?.includeCodeReady !== undefined)
 			params.includeCodeReady = opts.includeCodeReady;
 		if (opts?.outputHint !== undefined) params.outputHint = opts.outputHint;
+		if (opts?.deepRead === true) params.deepRead = true;
 		return this.bridge.request("getNodeContext", params, this.fileKey);
 	}
 

@@ -54,9 +54,50 @@ function fmcpClone(v, depth, seen) {
 }
 
 // One top-level note instead of per-node markers: how many nodes had children cut at the depth cap.
+// A deep read (opts._budget) also reports what its node budget / the request deadline left unopened.
 function fmcpWithDepthSummary(data, opts, depth) {
   if (opts && opts._cut && opts._cut.nodes > 0) data._depthTruncated = { depth: depth, nodes: opts._cut.nodes };
+  if (opts && opts._budget && opts._budget.nodesCut > 0) {
+    data._budgetTruncated = {
+      reason: opts._budget.reason,
+      limit: opts._budget.reason === 'deadline' ? opts._budget.deadlineMs : opts._budget.limit,
+      nodesCut: opts._budget.nodesCut,
+      hint: 'Nodes marked budgetTruncated were not opened (their children are unread; nodesCut counts those nodes, not their descendants). Read them by id with nodeId, or lower depth.'
+    };
+  }
   return data;
+}
+
+// Depth caps of GET_DOCUMENT_STRUCTURE / GET_NODE_CONTEXT: 3 for a plain read, 20 when the request carries deepRead:true.
+var FMCP_PLAIN_MAX_DEPTH = 3;
+var FMCP_DEEP_MAX_DEPTH = 20;
+// A deep read opens at most this many nodes; the rest is reported (_budgetTruncated), not read.
+var FMCP_DEEP_NODE_BUDGET = 20000;
+// UI-side timeout of GET_NODE_CONTEXT (ui.html), for the deadline when the request carries none.
+var FMCP_DEEP_DEFAULT_UI_TIMEOUT = 90000;
+
+// Node budget + deadline of one deep read; shared by every branch of the (parallel) tree walk.
+function fmcpDeepBudget(msg) {
+  var margin = typeof FMCP_READ_DEADLINE_MARGIN_MS === 'number' ? FMCP_READ_DEADLINE_MARGIN_MS : 4000;
+  var deadline = typeof msg.__fmcpDeadline === 'number' ? msg.__fmcpDeadline : Date.now() + FMCP_DEEP_DEFAULT_UI_TIMEOUT - margin;
+  return { limit: FMCP_DEEP_NODE_BUDGET, deadline: deadline, deadlineMs: Math.max(0, deadline - Date.now()), visited: 0, nodesCut: 0, reason: null };
+}
+
+// The effective depth of a request and the depthClamped notice (null when nothing was lowered).
+// A plain read keeps the original {requested, applied} shape; a deep read adds reason + hint.
+function fmcpDepthRequest(msg) {
+  var deepRead = msg.deepRead === true;
+  var cap = deepRead ? FMCP_DEEP_MAX_DEPTH : FMCP_PLAIN_MAX_DEPTH;
+  var depth = Math.min(Math.max(msg.depth != null ? msg.depth : 1, 0), cap);
+  var clamped = null;
+  if (msg.depth != null && Number(msg.depth) > cap) {
+    clamped = { requested: Number(msg.depth), applied: depth };
+    if (deepRead) {
+      clamped.reason = 'maxDepth';
+      clamped.hint = 'depth is capped at ' + cap + ' (deep read).';
+    }
+  }
+  return { depth: depth, deepRead: deepRead, clamped: clamped };
 }
 
 // Non-empty string style id (figma.mixed / '' / undefined are all "no single style").
@@ -1955,6 +1996,22 @@ figma.ui.onmessage = async (msg) => {
   // Build node payload for GET_DOCUMENT_STRUCTURE / GET_NODE_CONTEXT (layout, constraints, visual, typography, code-ready, Ana-DS)
   async function buildNodePayload(node, currentDepth, maxDepth, opts) {
     if (currentDepth > maxDepth) return null;
+    var budget = opts._budget;
+    if (budget) {
+      // Deep read: one counter + the request deadline shared by all parallel branches. Once spent, nodes
+      // are not opened (a stub keeps their id) and counted in nodesCut. The requested root is always opened.
+      budget.visited++;
+      if (!budget.reason) {
+        if (budget.visited > budget.limit) budget.reason = 'nodeBudget';
+        else if (Date.now() > budget.deadline) budget.reason = 'deadline';
+      }
+      if (budget.reason && currentDepth > 0) {
+        budget.nodesCut++;
+        var stub = { id: node.id, name: node.name, type: node.type, budgetTruncated: true };
+        if (node.children && node.children.length > 0) stub.childCount = node.children.length;
+        return stub;
+      }
+    }
     var verbosity = opts.verbosity || 'summary';
     var includeLayout = opts.includeLayout === true || verbosity === 'full';
     var includeVisual = opts.includeVisual === true || verbosity === 'full';
@@ -2139,7 +2196,7 @@ figma.ui.onmessage = async (msg) => {
     if (mixedFields.length > 0) out.mixedFields = mixedFields;
 
     if (node.children && node.children.length > 0 && currentDepth >= maxDepth) {
-      // Depth cap (max 3). Default responses carry ONE top-level summary (_depthTruncated);
+      // Depth cap (3, or 20 on a deep read). Default responses carry ONE top-level summary (_depthTruncated);
       // per-node markers only in full verbosity or when the request opts in (truncationMarkers:true).
       if (opts.truncationMarkers === true || verbosity === 'full') {
         out.childCount = node.children.length;
@@ -5524,8 +5581,9 @@ figma.ui.onmessage = async (msg) => {
       await fmcpReadBudget(figma.loadAllPagesAsync(), FMCP_READ_BUDGETS.loadAllPages, 'loadAllPagesAsync', fmcpStampDeadline(msg));
 
       // v1.8.0: Use != null instead of || so depth=0 is preserved (|| would rewrite 0 to default).
-      var depth = Math.min(Math.max(msg.depth != null ? msg.depth : 1, 0), 3);
-      var depthClamped = msg.depth != null && Number(msg.depth) > 3 ? { requested: Number(msg.depth), applied: depth } : null;
+      var depthReq = fmcpDepthRequest(msg);
+      var depth = depthReq.depth;
+      var depthClamped = depthReq.clamped;
       var verbosity = msg.verbosity || 'summary';
       var opts = {
         textRanges: msg.textRanges === true,
@@ -5538,6 +5596,7 @@ figma.ui.onmessage = async (msg) => {
         truncationMarkers: msg.truncationMarkers === true,
         _cut: { nodes: 0 }
       };
+      if (depthReq.deepRead) opts._budget = fmcpDeepBudget(msg);
 
       var document = {
         name: figma.root.name,
@@ -5591,8 +5650,9 @@ figma.ui.onmessage = async (msg) => {
         } else {
           // v1.8.0: Context-safe defaults — depth=1, verbosity="summary" (was depth=2, verbosity="standard").
           // Use != null instead of || so depth=0 is preserved.
-          var depthNode = Math.min(Math.max(msg.depth != null ? msg.depth : 1, 0), 3);
-          var depthClampedNode = msg.depth != null && Number(msg.depth) > 3 ? { requested: Number(msg.depth), applied: depthNode } : null;
+          var depthReqNode = fmcpDepthRequest(msg);
+          var depthNode = depthReqNode.depth;
+          var depthClampedNode = depthReqNode.clamped;
           var verbosityNode = msg.verbosity || 'summary';
           var optsNode = {
             textRanges: msg.textRanges === true,
@@ -5605,6 +5665,7 @@ figma.ui.onmessage = async (msg) => {
             truncationMarkers: msg.truncationMarkers === true,
             _cut: { nodes: 0 }
           };
+          if (depthReqNode.deepRead) optsNode._budget = fmcpDeepBudget(msg);
 
           var nodeTree = await buildNodePayload(targetNode, 0, depthNode, optsNode);
           figma.ui.postMessage({

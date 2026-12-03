@@ -1181,25 +1181,27 @@
       }
     };
 
-    window.getDocumentStructure = (depth, verbosity, includeLayout, includeVisual, includeTypography, includeCodeReady, outputHint) => {
+    window.getDocumentStructure = (depth, verbosity, includeLayout, includeVisual, includeTypography, includeCodeReady, outputHint, deepRead) => {
       var payload = { depth: depth != null ? depth : 1, verbosity: verbosity || 'summary' }; // keeps depth=0
       if (includeLayout !== undefined) payload.includeLayout = !!includeLayout;
       if (includeVisual !== undefined) payload.includeVisual = !!includeVisual;
       if (includeTypography !== undefined) payload.includeTypography = !!includeTypography;
       if (includeCodeReady !== undefined) payload.includeCodeReady = !!includeCodeReady;
       if (outputHint !== undefined && outputHint != null) payload.outputHint = outputHint;
+      if (deepRead === true) payload.deepRead = true;
       return window.sendPluginCommand('GET_DOCUMENT_STRUCTURE', payload, 90000).then(function(r) {
         if (r && r.success === false) return r;
         return r && r.data !== undefined ? r.data : r;
       });
     };
-    window.getNodeContext = (nodeId, depth, verbosity, includeLayout, includeVisual, includeTypography, includeCodeReady, outputHint) => {
+    window.getNodeContext = (nodeId, depth, verbosity, includeLayout, includeVisual, includeTypography, includeCodeReady, outputHint, deepRead) => {
       var payload = { nodeId: nodeId, depth: depth != null ? depth : 2, verbosity: verbosity || 'standard' }; // keeps depth=0
       if (includeLayout !== undefined) payload.includeLayout = !!includeLayout;
       if (includeVisual !== undefined) payload.includeVisual = !!includeVisual;
       if (includeTypography !== undefined) payload.includeTypography = !!includeTypography;
       if (includeCodeReady !== undefined) payload.includeCodeReady = !!includeCodeReady;
       if (outputHint !== undefined && outputHint != null) payload.outputHint = outputHint;
+      if (deepRead === true) payload.deepRead = true;
       return window.sendPluginCommand('GET_NODE_CONTEXT', payload, 90000).then(function(r) {
         if (r && r.success === false) return r;
         return r && r.data !== undefined ? r.data : r;
@@ -2207,10 +2209,10 @@
                 return window.setInstanceProperties(params.nodeId, params.properties);
               }
               if (method === 'getDocumentStructure') {
-                return window.getDocumentStructure(params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
+                return window.getDocumentStructure(params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint, params.deepRead);
               }
               if (method === 'getNodeContext') {
-                return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
+                return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint, params.deepRead);
               }
               if (method === 'getLocalStyles') {
                 return window.getLocalStyles(params.verbosity);
@@ -2446,8 +2448,8 @@
               if (method === 'captureScreenshot') return window.captureScreenshot(params.nodeId, params.options);
               if (method === 'batchExportNodes') return window.batchExportNodes(params.nodeIds, params.format, params.scale, params.svgOutlineText, params.svgIncludeId, params.svgSimplifyStroke);
               if (method === 'setInstanceProperties') return window.setInstanceProperties(params.nodeId, params.properties);
-              if (method === 'getDocumentStructure') return window.getDocumentStructure(params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
-              if (method === 'getNodeContext') return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
+              if (method === 'getDocumentStructure') return window.getDocumentStructure(params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint, params.deepRead);
+              if (method === 'getNodeContext') return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint, params.deepRead);
               if (method === 'getLocalStyles') return window.getLocalStyles(params.verbosity);
               if (method === 'getConsoleLogs') return window.getConsoleLogs(params.limit);
               if (method === 'getNodeJson') return window.getNodeJson(params);

@@ -20,6 +20,12 @@ import { PluginBridgeServer } from "./core/plugin-bridge-server.js";
 import { PluginBridgeConnector } from "./core/plugin-bridge-connector.js";
 import { parseFigmaUrl } from "./core/figma-url.js";
 import {
+	applyDepthNotice,
+	depthCacheParams,
+	depthSchema,
+	planDepth,
+} from "./core/depth-policy.js";
+import {
 	truncateRestResponse,
 	guardPluginPayload,
 } from "./core/response-guard.js";
@@ -566,7 +572,7 @@ export async function main() {
 					.describe(
 						"Target a specific connected file. Use figma_list_connected_files to see available files.",
 					),
-				depth: z.number().min(0).max(3).optional().default(1),
+				depth: depthSchema(1),
 				verbosity: z
 					.enum(["summary", "standard", "full"])
 					.optional()
@@ -628,10 +634,21 @@ export async function main() {
 							}
 						: undefined;
 
+				// depth > 3 only with output:"file" / maxKB (deep read); otherwise lowered to 3 + depthClamped
+				const plan = planDepth({ depth, output, maxKB });
+				const callOpts = plan.deepRead
+					? { ...(opts ?? {}), deepRead: true }
+					: opts;
+
 				// Cache stores the GUARDED payload so cache hits stay size-safe (v1.9.16)
 				const { key: cacheK, decorate } = routedCache(
 					"figma_get_file_data",
-					{ resolvedKey, depth, verbosity, opts },
+					{
+						resolvedKey,
+						...depthCacheParams(plan),
+						verbosity,
+						opts,
+					},
 					resolvedKey,
 				);
 				// v1.10.2: output/maxKB change the payload → never served from / stored in the 60s cache
@@ -646,7 +663,10 @@ export async function main() {
 						"figma_get_file_data",
 						{ skipGuard: true },
 					);
-				const data = await conn.getDocumentStructure(depth, verbosity, opts);
+				const data = applyDepthNotice(
+					await conn.getDocumentStructure(plan.depth, verbosity, callOpts),
+					plan,
+				);
 				if (data === undefined || data === null)
 					return toolResult(data, "figma_get_file_data");
 				if (customOutput)
@@ -698,12 +718,7 @@ export async function main() {
 					.optional()
 					.describe("Target a specific connected file."),
 				nodeId: z.string().optional(),
-				depth: z
-					.number()
-					.min(0)
-					.max(3)
-					.optional()
-					.default(LEGACY_DEFAULTS ? 2 : 1),
+				depth: depthSchema(LEGACY_DEFAULTS ? 2 : 1),
 				verbosity: z
 					.enum(["summary", "standard", "full"])
 					.optional()
@@ -787,10 +802,22 @@ export async function main() {
 						: undefined;
 				const effectiveNodeId = resolvedNodeId ?? nodeId?.trim();
 
+				// depth > 3 only with output:"file" / maxKB (deep read); otherwise lowered to 3 + depthClamped
+				const plan = planDepth({ depth, output, maxKB });
+				const callOpts = plan.deepRead
+					? { ...(opts ?? {}), deepRead: true }
+					: opts;
+
 				// Cache lookup (60s TTL) — bypassed when debug=true
 				const { key: cacheK, decorate } = routedCache(
 					"figma_get_design_context",
-					{ resolvedKey, effectiveNodeId, depth, verbosity, opts },
+					{
+						resolvedKey,
+						effectiveNodeId,
+						...depthCacheParams(plan),
+						verbosity,
+						opts,
+					},
 					resolvedKey,
 				);
 				const customOutput = output !== undefined || maxKB !== undefined;
@@ -804,9 +831,17 @@ export async function main() {
 						"figma_get_design_context",
 						{ skipGuard: true },
 					);
-				const data = effectiveNodeId
-					? await conn.getNodeContext(effectiveNodeId, depth, verbosity, opts)
-					: await conn.getDocumentStructure(depth, verbosity, opts);
+				const data = applyDepthNotice(
+					effectiveNodeId
+						? await conn.getNodeContext(
+								effectiveNodeId,
+								plan.depth,
+								verbosity,
+								callOpts,
+							)
+						: await conn.getDocumentStructure(plan.depth, verbosity, callOpts),
+					plan,
+				);
 				if (data === undefined || data === null)
 					return toolResult(data, "figma_get_design_context");
 				if (customOutput)
