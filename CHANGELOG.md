@@ -12,6 +12,47 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimine uygu
 
 Bu changelog'a ekleme öncesi sürümlerin tam ayrıntıları için `git log` kullanılabilir.
 
+## [1.10.3] — 2026-12-03 — Token bütçesi, derin okuma, eklenti hata alanları
+
+### Fixed
+
+- **`output:"file"` yanıtı kesmeyi gizlemiyor.** Derinlik ya da bütçe nedeniyle kesilen okumada `depthClamped`, `_depthTruncated` ve `_budgetTruncated` notları satır içinde dönüyor; veri kesildiyse ipucu artık "eksiksiz, kırpılmamış" demiyor.
+- **`maxKB` ile derin okuma büyük ağaçta ~3 seviyeye düzleşmiyor.** Satır içi sınır aşılınca yeni "derinlik kesme" aşaması en derin sığan seviyeyi koruyor; kesilen çocukların kimlikleri `_childrenTruncated.ids` içinde kalıyor ve `children` hep dizi (`_page.stage:"depth-cut"`, `depthCutAt`, `depthCutNodes`). Hiçbir seviye sığmazsa genel kırpma sürüyor ve `_page.depthCollapsedTo` kalan seviyeyi söylüyor.
+- **Eklenti: `GET_NODE_CONTEXT` son tarihi** mesaj geldiği anda damgalanıyor; yavaş `getNodeByIdAsync` derin okumayı UI zaman aşımına taşımıyor.
+- **`figma_get_status({includeGuide})`** metin olarak gelen `"true"`/`"false"` ya da yanlış yazılmış skill adı yüzünden bütün çağrıyı düşürmüyor; geçersiz ad `guide_error` ile geçerli adları listeliyor.
+- **`figma_validate_screen` açıklaması** artık skor düşükse ekranı silip yeniden kurmayı söylemiyor: düzelt, yeniden doğrula, 3 başarısızlıkta kullanıcıya sor.
+- **Eski eklenti işleyicilerinde de yapılandırılmış ağ hatası.** Her başarısız eklenti yanıtı `networkStalled`, `api`, `waitedMs`, `restFallback` alanlarını taşıyor (tek geçiş noktası `fmcpPost`); hata metni değişmedi.
+- **Köprü kimliği ve aynı dosyanın iki penceresi.** `welcome.bridgeInstanceId` (süreç başına) token kimliğinin dayanağı oldu; "bu dosya başka bir pencerede de açık" notu köprünün kapatma koduna (4001) bağlandı.
+- **Token yazma sırası.** Token kaydetme/silme sürerken eklenti eski depolama değerini benimsemiyor.
+- **Ağ alanları alakasız isteklere sızmıyor.** Eklenti yan alanları yalnız gerçek ağ takılmasında ve yalnız aynı hata metnini taşıyan yanıta ekliyor; takılmayı yutup başarıyla biten okumalar (görsel boyutu, annotation kategorileri, kütüphane değişkenleri, bölge ekran görüntüsü, toplu dışa aktarma) kayıt bırakmıyor. `figma_get_component` hataları ve araç hata zarfı da bu alanları taşıyor.
+- **Aynı dosya iki pencerede:** 4001 kapanışı bağlantı ne kadar eski olursa olsun not gösteriyor ve geri çekiliyor; iki pencere dosyayı birbirinden geri kapmıyor.
+- **Bileşen aramasında** `loadAllPagesAsync` takılırsa ikinci sınırlı tarama denenmiyor; bekleme ikiye katlanmıyor.
+- **Token:** kayıt onayından sonra gelen eski bir okuma yanıtı yeni kaydedilen token'ı silmiyor.
+- **Bileşen araması** eklentinin `{success:false}` yanıtını gerçek hata olarak yükseltiyor; zaman aşımı sınıflaması önce bayrağa, sonra metne bakıyor. Okuma işleyicilerinde ilk sayfa yükleme bütçesi isteğin kalan süresiyle ölçekleniyor (15–60 sn).
+- **Gömülü skill özleri tutarlı.** DS kimliği sırası (önce kayıt, sonra canlı keşif, ancak hepsi boşsa "Hangi DS?") ve onay kuralı (yalnız yıkıcı işlem ve yeni ekran özeti) özlerde tek hâle geldi; kural 1 ve `_nextStep` buna uyuyor. Sunucunun üretmediği `LIBRARY_MISMATCH` kodu özlerden çıktı.
+
+### Added
+
+- **Derin okuma.** `figma_get_file_data` ve `figma_get_design_context` `depth` değerini `output:"file"` ya da `maxKB` ile 20'ye kadar kabul ediyor. Eklenti en çok 20.000 düğüm açıyor ve isteğin son tarihine uyuyor; dolunca alt düğümler kimlikli `budgetTruncated` taslağı olarak kalıyor ve yanıt `_budgetTruncated:{reason, limit, limitUnit, nodesCut, hint}` veriyor (opak zaman aşımı yok). Bu iki parametre olmadan 3'ten derin istek 3'e iniyor ve `depthClamped:{requested, applied, reason, hint}` dönüyor (hata değil). Eklenti 1.10.3'ten eskiyse `reason:"plugin-too-old"`.
+- **`figma_get_status({includeGuide})`:** `true` → gömülü skill özleri; skill adı → o skill'in tam metni (`skills/<ad>/SKILL.md`, öz bloğu çıkarılmış); `"full"` → beş skill'in tam metni.
+- **`FMCP_BOOTSTRAP=essentials|lean|full`** ortam değişkeni (varsayılan `essentials`).
+- **Ölçüm ve korumalar:** `scripts/measure-tool-descriptions.mjs` (araç açıklaması ölçümü, `depthSchema` gibi üretilen açıklamalar dahil) ve bütçe testi; gömülü öz üreticisinde zorunlu işaretler (satır başında, tam bir kez), 8000 karakter sert sınırı, `--check`, bilinmeyen argümanda çıkış 2.
+
+### Changed
+
+- **İlk `figma_get_status` yanıtı küçüldü.** `_bootstrap` 60.282 → 9.883 karakter (beş skill'in tam metni yerine ≈7,9K karakterlik özleri). Sonraki çağrılar 614 → 1.911 karakter: 8 kural ve anti-pattern listesi artık her yanıtta geliyor. `lean` kipi 1.827 karakter.
+- **`FMCP_BOOTSTRAP=full` ilk yükü 111.134 karakter** — 1.10.2'nin ilk yükünün (60.282) yaklaşık iki katı; eski davranışa en yakın kip ama daha büyük, çünkü beş skill'in tam metnini taşıyor.
+- **Araç açıklamaları** (`tools/list`, 72 araç): 45.581 → 37.156 karakter (%18). Sürüm notları açıklamalardan çıktı, tekrarlanan `figmaUrl`/`fileKey` metni kısaldı. **15.000 karakter hedefine inilemedi:** kalan metnin çoğu davranış kısıtı (zorunlu sıra, varsayılanlar, çıktı alanları) ve kısaltılması modelin aracı yanlış kullanmasına yol açar.
+- **`skill_cache_hint` alanı kaldırıldı,** yerine `guide_hint`: o sohbette öz alınmadıysa `includeGuide:true` ile istenmesini, yazmadan önce hangi skill'in tam metninin isteneceğini söylüyor.
+- **`depth` artık tam sayı** olmalı; `1.5` gibi ondalıklı değer doğrulama hatası veriyor (önceden sessizce 1 gibi davranıyordu).
+- Skill rehberi okuyucusu çalışma dizinindeki `skills/` klasörünü aday almıyor (başka bir projenin dosyalarını rehber diye sunabilirdi).
+
+### Notes
+
+- Eklenti değişiklikleri (`code.js`, `ui.html`) birim testleriyle ve sahte `figma` nesnesiyle doğrulandı; gerçek Figma'da denenmedi. Elle duman listesi PR açıklamasında.
+- Aynı sunucu sürecindeki ikinci ve sonraki sohbetler özü kendiliğinden almıyor; `guide_hint` modeli `includeGuide:true` çağrısına yönlendiriyor.
+- Kullanmak için: `git pull`, `npm run build`, ardından Figma'da eklentiyi yeniden yükleyin (derin okuma ve yeni hata alanları eklenti 1.10.3 ister).
+
 ## [1.10.2] — 2026-12-03 — Tasarımcı güvenilirliği, tam veri erişimi, güncel Figma API uyumu
 
 ### Fixed

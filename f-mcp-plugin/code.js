@@ -6,7 +6,7 @@
 
 // v1.8.0+: Plugin version reported in WebSocket "ready" handshake.
 // Keep in sync with package.json and src/core/version.ts.
-var FMCP_PLUGIN_VERSION = '1.10.2';
+var FMCP_PLUGIN_VERSION = '1.10.3';
 
 // ---------------------------------------------------------------------------
 // Shared pure helpers (compat + honest-result slice). Function declarations are
