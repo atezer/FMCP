@@ -1,0 +1,88 @@
+/**
+ * Tam rehber okuyucu: figma_get_status({includeGuide}) icin skills/<ad>/SKILL.md
+ * dosyalarini diskten okur. Paket `skills/` klasorunu tasir.
+ *
+ * Skill adi yalniz asagidaki bes sabit addan biri olabilir (yol gezinme yok).
+ * Bu liste scripts/generate-embedded-skills.mjs icindeki SKILL_NAMES ile
+ * ayni olmali; bir testle denetlenir.
+ */
+
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+export const GUIDE_SKILL_NAMES = [
+	"fmcp-intent-router",
+	"fmcp-screen-orchestrator",
+	"figma-canvas-ops",
+	"fmcp-screen-recipes",
+	"fmcp-project-rules",
+] as const;
+
+export type GuideSkillName = (typeof GUIDE_SKILL_NAMES)[number];
+
+/** true = oz + indeks, ad = tek skill'in tam metni, "full" = bes skill'in tam metni */
+export type IncludeGuide = boolean | GuideSkillName | "full";
+
+/** Enjekte edilebilir okuyucu: tam metni (frontmatter'siz) dondurur, okunamazsa firlatir. */
+export type SkillReader = (name: GuideSkillName) => string;
+
+export function isGuideSkillName(v: unknown): v is GuideSkillName {
+	return (
+		typeof v === "string" &&
+		(GUIDE_SKILL_NAMES as readonly string[]).includes(v)
+	);
+}
+
+export function stripFrontmatter(md: string): string {
+	const text = md.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+	if (!text.startsWith("---\n")) return text.trim();
+	const end = text.indexOf("\n---", 4);
+	if (end === -1) return text.trim();
+	const after = text.indexOf("\n", end + 4);
+	return (after === -1 ? "" : text.slice(after + 1)).trim();
+}
+
+/** Paket `skills/` klasoru icin aday dizinler (ESM dist/core, ts-jest CJS, cwd). */
+function candidateSkillRoots(): string[] {
+	const dirs: string[] = [];
+	// CJS (ts-jest) ve derlenmis dist/core: __dirname = <kok>/{src,dist}/core
+	if (typeof __dirname !== "undefined") {
+		dirs.push(resolve(__dirname, "..", "..", "skills"));
+	}
+	// ESM: giris dosyasi <kok>/dist/local-plugin-only.js (npx sembolik baglantisi cozulur)
+	const entry = process.argv[1];
+	if (entry) {
+		try {
+			const real = dirname(realpathSync(entry));
+			dirs.push(resolve(real, "..", "skills"), resolve(real, "skills"));
+		} catch {
+			// giris yolu cozulemedi; sonraki aday
+		}
+	}
+	dirs.push(resolve(process.cwd(), "skills"));
+	return dirs;
+}
+
+/** Varsayilan okuyucu: aday dizinleri sirayla dener. */
+export const defaultSkillReader: SkillReader = (name) => {
+	if (!isGuideSkillName(name))
+		throw new Error(`unknown skill: ${String(name)}`);
+	let lastErr: unknown;
+	for (const root of candidateSkillRoots()) {
+		try {
+			return stripFrontmatter(
+				readFileSync(join(root, name, "SKILL.md"), "utf8"),
+			);
+		} catch (e) {
+			lastErr = e;
+		}
+	}
+	const code =
+		(lastErr as NodeJS.ErrnoException | undefined)?.code ?? "read error";
+	throw new Error(`${skillSourceLabel(name)} okunamadi (${code})`);
+};
+
+/** Paket-ici goreli yol etiketi (kullanici yolu sizdirmaz). */
+export function skillSourceLabel(name: GuideSkillName): string {
+	return `skills/${name}/SKILL.md`;
+}

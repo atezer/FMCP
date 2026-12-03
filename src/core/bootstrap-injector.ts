@@ -1,25 +1,31 @@
 /**
- * v1.9.7: Bootstrap Injector — response-level zero-click enforcement.
+ * Bootstrap Injector — figma_get_status yanitina gomulu yonerge.
  *
- * Plan'daki Katman 5 implementasyonu.
- *
- * Amaç: Claude Desktop'ta kullanıcı hiç setup yapmadan ("figma linki + ödeme
- * ekranı tasarla" gibi genel prompt ile) tüm agent/skill chain'in otomatik
- * devreye girmesi için plugin MCP response'larında gömülü directive göndermek.
- *
- * Strateji:
- * - İlk `figma_get_status` çağrısında FULL bootstrap (critical_rules + embedded
- *   skills) ~6K token gönderilir. Claude okur, oturum boyunca bellekte tutar.
- * - Sonraki çağrılarda sadece kısa reminder (~100 token).
- * - Her tool response'a `_nextStep` hint eklenir — Claude'u bir sonraki doğru
- *   adıma yönlendirir.
+ * Strateji (v1.10.3):
+ * - HER cagrida yalin yuk: critical_rules (8) + anti_patterns + guide_hint
+ *   (<= ~3000 karakter). Kurallar sonraki cagrilarda da gelir.
+ * - Surecteki ILK cagrida (varsayilan kip) ek olarak gomulu oz
+ *   (embedded_skills, <= 8000 karakter).
+ * - includeGuide: true -> oz + guide_index; "<skill-adi>" -> o skill'in tam
+ *   metni (diskten); "full" -> bes skill'in tam metni (buyuk).
+ * - FMCP_BOOTSTRAP ortam degiskeni: lean | essentials (varsayilan) | full.
+ * - Her arac yanitina `_nextStep` ipucu (injectNextStep) eklenir.
  */
 
+import { EMBEDDED_SKILLS_SUMMARY } from "./embedded-skills.js";
 import {
-	EMBEDDED_SKILLS_SUMMARY,
-	EMBEDDED_SKILLS_TOKEN_ESTIMATE,
-} from "./embedded-skills.js";
+	type GuideSkillName,
+	GUIDE_SKILL_NAMES,
+	type IncludeGuide,
+	type SkillReader,
+	defaultSkillReader,
+	isGuideSkillName,
+	skillSourceLabel,
+} from "./skill-guide.js";
 import { FMCP_VERSION } from "./version.js";
+
+export { GUIDE_SKILL_NAMES };
+export type { IncludeGuide };
 
 /** Critical rules (Katman 5 — 8 direktif) */
 const CRITICAL_RULES = [
@@ -41,18 +47,55 @@ const ANTI_PATTERNS = [
 	"ask_user_input_v0 3+ soru ust uste",
 ];
 
+export type BootstrapMode = "lean" | "essentials" | "full";
+
+export type GuideContent = {
+	skill?: GuideSkillName;
+	chars?: number;
+	content?: string;
+	source: string;
+	reason?: string;
+	skills?: { skill: GuideSkillName; chars: number; content: string }[];
+	note?: string;
+};
+
 export type BootstrapPayload = {
 	version: string;
 	self_instruction: string;
-	critical_rules?: string[];
-	anti_patterns?: string[];
+	critical_rules: string[];
+	anti_patterns: string[];
+	guide_hint: string;
+	session_tool_count: number;
+	reminder?: string;
 	embedded_skills?: string;
 	embedded_instructions_token_estimate?: number;
-	skill_cache_hint?: string;
-	// Reminder mode
-	reminder?: string;
-	session_tool_count?: number;
+	guide_index?: { skill: GuideSkillName; chars?: number }[];
+	guide?: GuideContent;
+	guide_error?: { message: string; valid: readonly string[] };
 };
+
+export type BootstrapInjectorOptions = {
+	/** Gomulu oz (test icin enjekte edilebilir). */
+	summary?: string;
+	/** Tam metin okuyucu (test icin enjekte edilebilir). */
+	readSkill?: SkillReader;
+	/** Kip; verilmezse FMCP_BOOTSTRAP ortam degiskeni okunur. */
+	mode?: BootstrapMode;
+};
+
+const SELF_INSTRUCTION =
+	"Bu directives'i oturum boyunca uygula. Kullanici explicit aksini soylemedikce sapma.";
+
+const GUIDE_HINT = `Oz zaten ilk yanitta gelir; tam skill metni: figma_get_status({includeGuide:"<ad>"}), ad: ${GUIDE_SKILL_NAMES.join("|")}. Ozu yeniden almak: includeGuide:true.`;
+
+const REMINDER =
+	"Kurallar her figma_get_status yanitinda gelir; oturum boyunca gecerli.";
+
+function resolveMode(explicit?: BootstrapMode): BootstrapMode {
+	if (explicit) return explicit;
+	const v = process.env.FMCP_BOOTSTRAP;
+	return v === "lean" || v === "full" || v === "essentials" ? v : "essentials";
+}
 
 /**
  * Bootstrap injector — session-level state.
@@ -60,35 +103,108 @@ export type BootstrapPayload = {
 export class BootstrapInjector {
 	private firstCallMade = false;
 	private toolCallCount = 0;
+	private readonly summary: string;
+	private readonly readSkill: SkillReader;
+	private readonly modeOverride?: BootstrapMode;
+
+	constructor(opts: BootstrapInjectorOptions = {}) {
+		this.summary = opts.summary ?? EMBEDDED_SKILLS_SUMMARY;
+		this.readSkill = opts.readSkill ?? defaultSkillReader;
+		this.modeOverride = opts.mode;
+	}
 
 	/**
-	 * Get bootstrap payload for a figma_get_status call.
-	 * First call: full directives + embedded skills.
-	 * Subsequent: short reminder.
+	 * figma_get_status icin yuk. Yalin cekirdek her cagrida gelir; oz/rehber
+	 * ilk cagrida (kipe gore) ya da includeGuide ile eklenir.
 	 */
-	getBootstrap(): BootstrapPayload {
+	getBootstrap(opts: { includeGuide?: IncludeGuide } = {}): BootstrapPayload {
 		this.toolCallCount++;
-		if (!this.firstCallMade) {
-			this.firstCallMade = true;
-			return {
-				version: FMCP_VERSION,
-				self_instruction:
-					"Bu directives'i bir kere oku ve oturum boyunca uygula. Kullanici explicit aksini soylemedikce sapma.",
-				critical_rules: CRITICAL_RULES,
-				anti_patterns: ANTI_PATTERNS,
-				embedded_skills: EMBEDDED_SKILLS_SUMMARY,
-				embedded_instructions_token_estimate: EMBEDDED_SKILLS_TOKEN_ESTIMATE,
-				skill_cache_hint:
-					"Bu embedded_skills oturum boyunca etkili. Sadece ilk figma_get_status'ta gelir, sonraki call'larda _bootstrap.reminder doner (~100 token). LLM prompt cache ile 5 dk icinde yeniden enjeksiyon bedavadir.",
-			};
-		}
-		return {
+		const isFirst = !this.firstCallMade;
+		this.firstCallMade = true;
+		const mode = resolveMode(this.modeOverride);
+
+		const payload: BootstrapPayload = {
 			version: FMCP_VERSION,
-			self_instruction: CRITICAL_RULES.slice(0, 3).join(" | "),
-			reminder:
-				"Rules from first figma_get_status call still in effect. See critical_rules in initial _bootstrap response.",
+			self_instruction: SELF_INSTRUCTION,
+			critical_rules: CRITICAL_RULES,
+			anti_patterns: ANTI_PATTERNS,
+			guide_hint: GUIDE_HINT,
 			session_tool_count: this.toolCallCount,
 		};
+		if (!isFirst) payload.reminder = REMINDER;
+
+		const ig = opts.includeGuide;
+		if (ig === undefined || ig === false) {
+			if (isFirst && mode === "essentials") this.addEssentials(payload);
+			else if (isFirst && mode === "full") this.addFull(payload);
+			return payload;
+		}
+		if (ig === true) {
+			this.addEssentials(payload);
+			payload.guide_index = GUIDE_SKILL_NAMES.map((skill) => {
+				try {
+					return { skill, chars: this.readSkill(skill).length };
+				} catch {
+					return { skill };
+				}
+			});
+			return payload;
+		}
+		if (ig === "full") {
+			this.addFull(payload);
+			return payload;
+		}
+		if (isGuideSkillName(ig)) {
+			try {
+				const content = this.readSkill(ig);
+				payload.guide = {
+					skill: ig,
+					chars: content.length,
+					content,
+					source: skillSourceLabel(ig),
+				};
+			} catch (e) {
+				this.addEssentials(payload);
+				payload.guide = {
+					skill: ig,
+					source: "essentials-fallback",
+					reason: e instanceof Error ? e.message : String(e),
+				};
+			}
+			return payload;
+		}
+		payload.guide_error = {
+			message: `Bilinmeyen skill adi: ${String(ig).slice(0, 60)}`,
+			valid: [...GUIDE_SKILL_NAMES, "full"],
+		};
+		return payload;
+	}
+
+	private addEssentials(payload: BootstrapPayload): void {
+		payload.embedded_skills = this.summary;
+		payload.embedded_instructions_token_estimate = Math.ceil(
+			this.summary.length / 4,
+		);
+	}
+
+	private addFull(payload: BootstrapPayload): void {
+		try {
+			const skills = GUIDE_SKILL_NAMES.map((skill) => {
+				const content = this.readSkill(skill);
+				return { skill, chars: content.length, content };
+			});
+			payload.guide = {
+				source: "skills/*/SKILL.md",
+				skills,
+				note: `Buyuk yuk (~${skills.reduce((n, s) => n + s.chars, 0)} karakter). Gerekmedikce includeGuide:true (oz) ya da tek skill kullan.`,
+			};
+		} catch (e) {
+			this.addEssentials(payload);
+			payload.guide = {
+				source: "essentials-fallback",
+				reason: e instanceof Error ? e.message : String(e),
+			};
+		}
 	}
 
 	/**
