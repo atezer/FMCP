@@ -2,23 +2,33 @@
  * Deep read (depth > 3 with deepRead:true): depth cap 20, shared node budget, request deadline,
  * counted truncation (_budgetTruncated). Plain reads keep their old output.
  */
+import * as vm from "vm";
 import { hostNode } from "./host";
 import { loadPlugin, nodesOf } from "./harness";
 
 function ctx(h: any, nodeId: string, extra: Record<string, unknown> = {}) {
-	return h.send({ type: "GET_NODE_CONTEXT", requestId: "q", nodeId, ...extra }).then(() => h.last("GET_NODE_CONTEXT_RESULT", "q"));
+	return h
+		.send({ type: "GET_NODE_CONTEXT", requestId: "q", nodeId, ...extra })
+		.then(() => h.last("GET_NODE_CONTEXT_RESULT", "q"));
 }
 
 /** chain of `levels` nested frames: 7:0 > 7:1 > ... > 7:levels */
 function chain(levels: number, prefix = "7") {
-	let leaf: any = hostNode("FRAME", { id: `${prefix}:${levels}`, children: [] });
-	for (let i = levels - 1; i >= 0; i--) leaf = hostNode("FRAME", { id: `${prefix}:${i}`, children: [leaf] });
+	let leaf: any = hostNode("FRAME", {
+		id: `${prefix}:${levels}`,
+		children: [],
+	});
+	for (let i = levels - 1; i >= 0; i--)
+		leaf = hostNode("FRAME", { id: `${prefix}:${i}`, children: [leaf] });
 	return leaf;
 }
 
 function wide(rootId: string, n: number) {
 	const kids: any[] = [];
-	for (let i = 0; i < n; i++) kids.push(hostNode("TEXT", { id: `${rootId}.${i}`, characters: "x", children: [] }));
+	for (let i = 0; i < n; i++)
+		kids.push(
+			hostNode("TEXT", { id: `${rootId}.${i}`, characters: "x", children: [] }),
+		);
 	return hostNode("FRAME", { id: rootId, children: kids });
 }
 
@@ -55,7 +65,11 @@ describe("deep read depth cap", () => {
 		const h = loadPlugin();
 		nodesOf(h)["7:0"] = chain(25);
 		const res = await ctx(h, "7:0", { depth: 25, deepRead: true });
-		expect(res.data.depthClamped).toMatchObject({ requested: 25, applied: 20, reason: "maxDepth" });
+		expect(res.data.depthClamped).toMatchObject({
+			requested: 25,
+			applied: 20,
+			reason: "maxDepth",
+		});
 		expect(typeof res.data.depthClamped.hint).toBe("string");
 		expect(depthOf(res.data.node)).toBe(20);
 		expect(res.data._depthTruncated).toEqual({ depth: 20, nodes: 1 });
@@ -80,16 +94,37 @@ describe("deep read node budget", () => {
 		// root + 4 children opened (budget 5); 6 stubs that keep their id
 		const stubs = kids.filter((k: any) => k.budgetTruncated === true);
 		expect(stubs).toHaveLength(6);
-		expect(stubs[0]).toEqual({ id: "8:0.4", name: expect.any(String), type: "TEXT", budgetTruncated: true });
-		expect(kids.slice(0, 4).every((k: any) => k.budgetTruncated === undefined)).toBe(true);
-		expect(res.data._budgetTruncated).toMatchObject({ reason: "nodeBudget", limit: 5, nodesCut: 6 });
+		expect(stubs[0]).toEqual({
+			id: "8:0.4",
+			name: expect.any(String),
+			type: "TEXT",
+			budgetTruncated: true,
+		});
+		expect(
+			kids.slice(0, 4).every((k: any) => k.budgetTruncated === undefined),
+		).toBe(true);
+		expect(res.data._budgetTruncated).toMatchObject({
+			reason: "nodeBudget",
+			limit: 5,
+			limitUnit: "nodes",
+			nodesCut: 6,
+		});
 		expect(typeof res.data._budgetTruncated.hint).toBe("string");
 	});
 	it("stubs keep childCount of the unopened subtree", async () => {
 		const h = loadPlugin();
 		(h.ctx as any).FMCP_DEEP_NODE_BUDGET = 1;
-		const a = hostNode("FRAME", { id: "9:1", children: [hostNode("TEXT", { id: "9:1.1", children: [] }), hostNode("TEXT", { id: "9:1.2", children: [] })] });
-		const b = hostNode("FRAME", { id: "9:2", children: [hostNode("TEXT", { id: "9:2.1", children: [] })] });
+		const a = hostNode("FRAME", {
+			id: "9:1",
+			children: [
+				hostNode("TEXT", { id: "9:1.1", children: [] }),
+				hostNode("TEXT", { id: "9:1.2", children: [] }),
+			],
+		});
+		const b = hostNode("FRAME", {
+			id: "9:2",
+			children: [hostNode("TEXT", { id: "9:2.1", children: [] })],
+		});
 		nodesOf(h)["9:0"] = hostNode("FRAME", { id: "9:0", children: [a, b] });
 		const res = await ctx(h, "9:0", { depth: 5, deepRead: true });
 		const [first, second] = res.data.node.children;
@@ -103,7 +138,12 @@ describe("deep read node budget", () => {
 		nodesOf(h)["8:1"] = wide("8:1", 20100);
 		const res = await ctx(h, "8:1", { depth: 4, deepRead: true });
 		// root + 19999 children opened, 101 cut
-		expect(res.data._budgetTruncated).toMatchObject({ reason: "nodeBudget", limit: 20000, nodesCut: 101 });
+		expect(res.data._budgetTruncated).toMatchObject({
+			reason: "nodeBudget",
+			limit: 20000,
+			limitUnit: "nodes",
+			nodesCut: 101,
+		});
 	});
 	it("a tree inside the budget carries no _budgetTruncated", async () => {
 		const h = loadPlugin();
@@ -118,12 +158,51 @@ describe("deep read deadline", () => {
 	it("an expired request deadline leaves the children unopened and says so", async () => {
 		const h = loadPlugin();
 		nodesOf(h)["8:3"] = wide("8:3", 5);
-		const res = await ctx(h, "8:3", { depth: 6, deepRead: true, __fmcpDeadline: Date.now() - 1 });
+		const res = await ctx(h, "8:3", {
+			depth: 6,
+			deepRead: true,
+			__fmcpDeadline: Date.now() - 1,
+		});
 		expect(res.success).toBe(true);
 		expect(res.data.node.id).toBe("8:3");
-		expect(res.data.node.children.every((k: any) => k.budgetTruncated === true)).toBe(true);
-		expect(res.data._budgetTruncated).toMatchObject({ reason: "deadline", nodesCut: 5 });
+		expect(
+			res.data.node.children.every((k: any) => k.budgetTruncated === true),
+		).toBe(true);
+		expect(res.data._budgetTruncated).toMatchObject({
+			reason: "deadline",
+			limitUnit: "ms",
+			nodesCut: 5,
+		});
 		expect(res.data._budgetTruncated.limit).toBeGreaterThanOrEqual(0);
+	});
+	it("GET_NODE_CONTEXT is stamped on arrival with the 90 s UI timeout minus the margin", () => {
+		const h = loadPlugin();
+		expect((h.ctx as any).FMCP_READ_UI_TIMEOUTS.GET_NODE_CONTEXT).toBe(90000);
+		const left = vm.runInContext(
+			"(function(){var m={type:'GET_NODE_CONTEXT'};fmcpStampDeadline(m);return m.__fmcpDeadline-Date.now();})()",
+			h.ctx,
+		) as number;
+		expect(left).toBeGreaterThan(85000);
+		expect(left).toBeLessThanOrEqual(86000);
+	});
+	it("a slow getNodeByIdAsync does not push the deadline past the request's arrival time", async () => {
+		const h = loadPlugin();
+		nodesOf(h)["8:5"] = wide("8:5", 5);
+		const ui = (h.ctx as any).FMCP_READ_UI_TIMEOUTS;
+		ui.GET_NODE_CONTEXT = 300; // tiny window, no margin: the deadline lapses while the node is still being fetched
+		(h.ctx as any).FMCP_READ_DEADLINE_MARGIN_MS = 0;
+		const nodes = nodesOf(h);
+		h.figma.getNodeByIdAsync = async (id: string) => {
+			await new Promise((r) => setTimeout(r, 600));
+			return nodes[id] || null;
+		};
+		const res = await ctx(h, "8:5", { depth: 6, deepRead: true });
+		expect(res.success).toBe(true);
+		expect(res.data._budgetTruncated).toMatchObject({
+			reason: "deadline",
+			limitUnit: "ms",
+			nodesCut: 5,
+		});
 	});
 	it("without a stamped deadline one is derived from the UI timeout (a fresh read is not cut)", async () => {
 		const h = loadPlugin();
@@ -135,7 +214,9 @@ describe("deep read deadline", () => {
 
 describe("GET_DOCUMENT_STRUCTURE deep read", () => {
 	function structure(h: any, extra: Record<string, unknown>) {
-		return h.send({ type: "GET_DOCUMENT_STRUCTURE", requestId: "d", ...extra }).then(() => h.last("GET_DOCUMENT_STRUCTURE_RESULT", "d"));
+		return h
+			.send({ type: "GET_DOCUMENT_STRUCTURE", requestId: "d", ...extra })
+			.then(() => h.last("GET_DOCUMENT_STRUCTURE_RESULT", "d"));
 	}
 	function setup(h: any) {
 		const page = hostNode("PAGE", { id: "0:1", children: [chain(6, "6")] });
@@ -158,7 +239,10 @@ describe("GET_DOCUMENT_STRUCTURE deep read", () => {
 		setup(h);
 		(h.ctx as any).FMCP_DEEP_NODE_BUDGET = 3;
 		const res = await structure(h, { depth: 8, deepRead: true });
-		expect(res.data._budgetTruncated).toMatchObject({ reason: "nodeBudget", limit: 3 });
+		expect(res.data._budgetTruncated).toMatchObject({
+			reason: "nodeBudget",
+			limit: 3,
+		});
 		expect(res.data._budgetTruncated.nodesCut).toBeGreaterThan(0);
 	});
 });

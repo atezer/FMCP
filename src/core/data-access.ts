@@ -188,6 +188,28 @@ export interface FinalizeOptions {
 	hint?: string;
 }
 
+const DEPTH_NOTE_KEYS = [
+	"depthClamped",
+	"_depthTruncated",
+	"_budgetTruncated",
+] as const;
+
+/** Top-level depth/budget cut notes of a plugin payload (also under a `data` envelope), copied verbatim. */
+function depthNotesOf(data: unknown): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	if (!data || typeof data !== "object" || Array.isArray(data)) return out;
+	const top = data as Record<string, unknown>;
+	const inner =
+		top.data && typeof top.data === "object" && !Array.isArray(top.data)
+			? (top.data as Record<string, unknown>)
+			: undefined;
+	for (const k of DEPTH_NOTE_KEYS) {
+		const v = top[k] !== undefined ? top[k] : inner?.[k];
+		if (v !== undefined) out[k] = v;
+	}
+	return out;
+}
+
 /**
  * The single place that turns a plugin payload into a tool response payload.
  * No output/maxKB → exactly the pre-existing guardPluginPayload behaviour.
@@ -201,13 +223,18 @@ export function finalizePluginPayload(
 	if (opts.output === "file") {
 		try {
 			const written = writeDataFile(data, toolName, opts.dataDir, opts.hint);
+			const notes = depthNotesOf(data);
+			const cut = Object.keys(notes).length > 0;
 			return {
 				success: true,
 				output: "file",
 				filePath: written.filePath,
 				sizeKB: written.sizeKB,
 				summary: written.summary,
-				hint: "Eksiksiz, kırpılmamış JSON dosyaya yazıldı (yanıtta veri yok). Dosyayı okuyarak devam edin; dosya sistemine erişiminiz yoksa maxKB (en çok 250) ya da daha dar kapsam (nodeId, depth) kullanın.",
+				...notes,
+				hint: cut
+					? "JSON dosyaya yazıldı (yanıtta veri yok), ancak dosyadaki veri derinlik/bütçe nedeniyle kesildi; depthClamped/_depthTruncated/_budgetTruncated notlarına bakın. Dosyayı okuyarak devam edin; kesilen düğümleri nodeId ile ayrıca isteyin ya da depth'i düşürün."
+					: "Eksiksiz, kırpılmamış JSON dosyaya yazıldı (yanıtta veri yok). Dosyayı okuyarak devam edin; dosya sistemine erişiminiz yoksa maxKB (en çok 250) ya da daha dar kapsam (nodeId, depth) kullanın.",
 			};
 		} catch (err) {
 			const guarded = guardPluginPayload(data, toolName, opts.debug, {

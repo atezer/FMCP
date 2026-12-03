@@ -61,6 +61,7 @@ function fmcpWithDepthSummary(data, opts, depth) {
     data._budgetTruncated = {
       reason: opts._budget.reason,
       limit: opts._budget.reason === 'deadline' ? opts._budget.deadlineMs : opts._budget.limit,
+      limitUnit: opts._budget.reason === 'deadline' ? 'ms' : 'nodes',
       nodesCut: opts._budget.nodesCut,
       hint: 'Nodes marked budgetTruncated were not opened (their children are unread; nodesCut counts those nodes, not their descendants). Read them by id with nodeId, or lower depth.'
     };
@@ -1114,7 +1115,9 @@ var FMCP_READ_UI_TIMEOUTS = {
   GET_DEV_RESOURCES: 30000, GET_MEASUREMENTS: 30000, GET_TEXT_SEGMENTS: 30000, GET_PLUGIN_DATA: 30000,
   GET_REACTIONS: 60000,
   // Older requests that load every page (UI timeouts in ui.html): same deadline rule.
-  GET_LOCAL_COMPONENTS: 120000, SEARCH_LIBRARY_ASSETS: 120000, GET_DOCUMENT_STRUCTURE: 90000
+  GET_LOCAL_COMPONENTS: 120000, SEARCH_LIBRARY_ASSETS: 120000, GET_DOCUMENT_STRUCTURE: 90000,
+  // Deep read of one node (ui.html times it out at 90 s): the deadline starts when the message arrives, not after getNodeByIdAsync.
+  GET_NODE_CONTEXT: 90000
 };
 var FMCP_READ_DEADLINE_MARGIN_MS = 4000;
 var FMCP_READ_MIN_BUDGET_MS = 1000;
