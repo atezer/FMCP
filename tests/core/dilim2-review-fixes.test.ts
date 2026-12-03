@@ -2,6 +2,9 @@
  * Dilim 2 review fixes (bridge side): the component-search fallback does not repeat a stalled
  * loadAllPagesAsync (O4), and a tool's error envelope carries the structured network fields (K2).
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { safeToolHandler } from "../../src/core/tool-handler";
 import { runComponentSearch } from "../../src/core/data-access";
 import { networkFailureFields, pluginReplyError, toolErrorBody } from "../../src/core/plugin-bridge-server";
 
@@ -64,5 +67,38 @@ describe("K2: tool error envelope", () => {
 	it("wrongly typed fields are ignored", () => {
 		const e = Object.assign(new Error("x"), { networkStalled: "yes", api: 3, waitedMs: "5", restFallback: {} });
 		expect(networkFailureFields(e)).toEqual({});
+	});
+});
+
+describe("K-g: safeToolHandler is wired to toolErrorBody", () => {
+	it("a thrown stall error becomes an isError envelope with the structured fields", async () => {
+		const err = pluginReplyError({ error: "Figma did not answer in time: x", networkStalled: true, api: "getNodeByIdAsync", waitedMs: 5000 });
+		const res = await safeToolHandler(async () => {
+			throw err;
+		})({});
+		expect(res.isError).toBe(true);
+		expect(JSON.parse(res.content[0].text)).toEqual({
+			success: false,
+			error: "Figma did not answer in time: x",
+			networkStalled: true,
+			api: "getNodeByIdAsync",
+			waitedMs: 5000,
+		});
+	});
+
+	it("a plain failure is {success:false, error}; a normal result passes through", async () => {
+		const bad = await safeToolHandler(async () => {
+			throw new Error("boom");
+		})({});
+		expect(JSON.parse(bad.content[0].text)).toEqual({ success: false, error: "boom" });
+		const ok = { content: [{ type: "text" as const, text: "{}" }] };
+		expect(await safeToolHandler(async () => ok)({})).toBe(ok);
+	});
+
+	it("local-plugin-only.ts uses this wrapper and defines no copy of its own", () => {
+		const src = readFileSync(join(__dirname, "..", "..", "src", "local-plugin-only.ts"), "utf8");
+		expect(src).toMatch(/import \{ safeToolHandler \} from "\.\/core\/tool-handler\.js"/);
+		expect(src).not.toMatch(/function safeToolHandler/);
+		expect(src).not.toMatch(/toolErrorBody/);
 	});
 });

@@ -14,7 +14,8 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { getConfig } from "./core/config.js";
 import { createChildLogger } from "./core/logger.js";
-import { PluginBridgeServer, toolErrorBody, } from "./core/plugin-bridge-server.js";
+import { PluginBridgeServer } from "./core/plugin-bridge-server.js";
+import { safeToolHandler } from "./core/tool-handler.js";
 import { PluginBridgeConnector } from "./core/plugin-bridge-connector.js";
 import { parseFigmaUrl } from "./core/figma-url.js";
 import { applyDepthNotice, depthCacheParams, depthSchema, planDepth, } from "./core/depth-policy.js";
@@ -214,25 +215,6 @@ function normalizeForCompare(s) {
 const PLUGIN_NOT_CONNECTED = "F-MCP ATezer Bridge plugin not connected. Open Figma → Plugins → Development → F-MCP ATezer Bridge, wait for 'ready'.";
 // analyzeCodeForWarnings + CodeWarning type moved to ./core/code-warnings.ts (v1.8.1)
 // Imported at the top of this file — this comment marks where the helper used to live.
-/** Wrap a tool handler with try-catch to prevent unhandled rejections. */
-function safeToolHandler(handler) {
-    return async (params) => {
-        try {
-            return await handler(params);
-        }
-        catch (err) {
-            return {
-                content: [
-                    {
-                        type: "text",
-                        text: JSON.stringify(toolErrorBody(err)),
-                    },
-                ],
-                isError: true,
-            };
-        }
-    };
-}
 /** Ortak hedef-dosya açıklamaları: tools/list'te her araçta tekrar eder, bu yüzden kısa tutulur. */
 const FIGMA_URL_DESC = "Target file URL.";
 const FILE_KEY_DESC = "Target file key; required for writes when several files are connected.";

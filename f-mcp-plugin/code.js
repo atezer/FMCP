@@ -288,7 +288,7 @@ async function postExecuteScan(result) {
 
   for (var i = 0; i < nodeIds.length; i++) {
     var root;
-    try { root = await fmcpNodeById(nodeIds[i]); } catch (e) { continue; }
+    try { root = await fmcpNodeById(nodeIds[i]); } catch (e) { fmcpForgetExtra(e); continue; }
     if (!root) continue;
     var stack = [root];
     var visited = 0;
@@ -3539,6 +3539,7 @@ figma.ui.onmessage = async (msg) => {
         try {
           component = await fmcpReadBudget(figma.importComponentByKeyAsync(msg.componentKey), FMCP_READ_BUDGETS.importByKey, 'importComponentByKeyAsync');
         } catch (importError) {
+          fmcpForgetExtra(importError);
           console.log('🌉 [F-MCP ATezer Bridge] Not a published component, trying local...');
         }
       }

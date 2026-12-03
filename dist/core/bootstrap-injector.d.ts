@@ -17,7 +17,7 @@ export { GUIDE_SKILL_NAMES };
 export type { IncludeGuide };
 /**
  * figma_get_status `includeGuide` sema degeri. Sondaki z.string() katidir:
- * yanlis yazilmis ad ya da "true" metni zod'da dusmez, getBootstrap'a ulasir
+ * yanlis yazilmis ad, "true" metni, sayi ya da null zod'da dusmez, getBootstrap'a ulasir
  * (guide_error). JSON semasinda enum gorunmeye devam eder.
  */
 export declare const includeGuideSchema: z.ZodUnion<readonly [z.ZodBoolean, z.ZodEnum<{
@@ -26,7 +26,7 @@ export declare const includeGuideSchema: z.ZodUnion<readonly [z.ZodBoolean, z.Zo
     "figma-canvas-ops": "figma-canvas-ops";
     "fmcp-screen-recipes": "fmcp-screen-recipes";
     "fmcp-project-rules": "fmcp-project-rules";
-}>, z.ZodLiteral<"full">, z.ZodString]>;
+}>, z.ZodLiteral<"full">, z.ZodString, z.ZodNumber, z.ZodNull]>;
 export type BootstrapMode = "lean" | "essentials" | "full";
 export type GuideContent = {
     skill?: GuideSkillName;
@@ -84,7 +84,7 @@ export declare class BootstrapInjector {
      * ilk cagrida (kipe gore) ya da includeGuide ile eklenir.
      */
     getBootstrap(opts?: {
-        includeGuide?: IncludeGuide | string;
+        includeGuide?: IncludeGuide | string | number | null;
     }): BootstrapPayload;
     private addEssentials;
     private addFull;

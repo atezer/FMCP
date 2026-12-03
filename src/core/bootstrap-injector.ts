@@ -30,7 +30,7 @@ export type { IncludeGuide };
 
 /**
  * figma_get_status `includeGuide` sema degeri. Sondaki z.string() katidir:
- * yanlis yazilmis ad ya da "true" metni zod'da dusmez, getBootstrap'a ulasir
+ * yanlis yazilmis ad, "true" metni, sayi ya da null zod'da dusmez, getBootstrap'a ulasir
  * (guide_error). JSON semasinda enum gorunmeye devam eder.
  */
 export const includeGuideSchema = z.union([
@@ -38,6 +38,9 @@ export const includeGuideSchema = z.union([
 	z.enum(GUIDE_SKILL_NAMES),
 	z.literal("full"),
 	z.string(),
+	// 1, 0, null ... de cagriyi dusurmesin: getBootstrap bunlari guide_error'a cevirir (boolean'a CEVRILMEZ).
+	z.number(),
+	z.null(),
 ]);
 
 /** Critical rules (Katman 5 — 8 direktif) */
@@ -131,7 +134,7 @@ export class BootstrapInjector {
 	 * ilk cagrida (kipe gore) ya da includeGuide ile eklenir.
 	 */
 	getBootstrap(
-		opts: { includeGuide?: IncludeGuide | string } = {},
+		opts: { includeGuide?: IncludeGuide | string | number | null } = {},
 	): BootstrapPayload {
 		this.toolCallCount++;
 		const isFirst = !this.firstCallMade;

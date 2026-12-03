@@ -142,3 +142,61 @@ describe("depth-cut details", () => {
 		expect(out._page.depthCollapsedTo).toBeLessThan(8);
 	});
 });
+
+describe("depth-cut id counters come from the tree that is left", () => {
+	function markers(n: any, acc: any[] = []): any[] {
+		if (!n || typeof n !== "object") return acc;
+		if (n._childrenTruncated) acc.push(n._childrenTruncated);
+		for (const c of n.children ?? []) markers(c, acc);
+		return acc;
+	}
+	it.each([
+		[6, 6, 80],
+		[6, 7, 250],
+		[8, 5, 100],
+	])(
+		"b=%i L=%i maxKB=%i: cut children keep their ids, omitted is the real count",
+		(b, L, maxKB) => {
+			const data = { node: tree("1", b, L, 50) };
+			const out: any = finalizePluginPayload(data, "figma_get_design_context", {
+				maxKB,
+				dataDir: "/nonexistent",
+			});
+			expect(out._page.stage).toBe("depth-cut");
+			const ms = markers(out.node);
+			const idsInOutput = ms.reduce((a, m) => a + m.ids.length, 0);
+			const omittedInMarkers = ms.reduce((a, m) => a + (m.idsOmitted ?? 0), 0);
+			// the reported omitted count only covers markers that are still in the response
+			expect(out._page.childIdsOmitted ?? 0).toBe(omittedInMarkers);
+			// cut nodes' children are listed while the 2000 id / byte budget allows
+			const cutNodes = out._page.depthCutNodes as number;
+			expect(idsInOutput).toBeGreaterThanOrEqual(Math.min(cutNodes, 1500));
+			expect(idsInOutput).toBeLessThanOrEqual(2000);
+			// every cut node has all its (<=b) children listed unless the budget ran out
+			if (omittedInMarkers === 0) {
+				for (const m of ms) expect(m.ids.length).toBe(m.count);
+			}
+		},
+	);
+
+	it("long ids: the kept ids stay within the byte budget (min(28 KB, maxKB/2)) and the rest is counted as omitted", () => {
+		const maxKB = 80;
+		const data = { node: tree(`${"x".repeat(60)}:1`, 6, 6, 50) };
+		const out: any = finalizePluginPayload(data, "figma_get_design_context", {
+			maxKB,
+			dataDir: "/nonexistent",
+		});
+		expect(out._page.stage).toBe("depth-cut");
+		const ms = markers(out.node);
+		const idBytes = ms.reduce(
+			(a, m) =>
+				a + m.ids.reduce((x: number, id: string) => x + id.length + 3, 0),
+			0,
+		);
+		const omitted = ms.reduce((a, m) => a + (m.idsOmitted ?? 0), 0);
+		expect(idBytes).toBeLessThanOrEqual(Math.min(28 * 1024, maxKB * 512));
+		expect(idBytes).toBeGreaterThan(20 * 1024); // the budget really is used
+		expect(omitted).toBeGreaterThan(0); // and the ids that did not fit are counted
+		expect(out._page.childIdsOmitted).toBe(omitted);
+	});
+});

@@ -25,7 +25,7 @@ required_inputs:
 ## Öz
 Akış: DS kimliği → canlı keşif → Fast Path ya da tam akış → kurulum → doğrulama.
 
-- DS kimliği: `.claude/design-systems/registry.local.md` (active-ds) varsa tek kaynak. Yoksa sormadan keşfet: `figma_list_connected_files` → `figma_get_library_variables` → `figma_search_assets` (currentPageOnly=false) → `figma_get_design_system_summary`. Hepsi boşsa BİR kez "Hangi DS?" diye sor, kaydet. Kayıt doluyken URL ya da fileKey sorma.
+- DS kimliği: kayıt (`active-ds.md`/`registry.local.md`) varsa tek kaynak. Yoksa sormadan keşfet: `figma_list_connected_files` → `figma_get_library_variables` → `figma_search_assets` (currentPageOnly=false) → `figma_get_design_system_summary`. Hepsi boşsa BİR kez "Hangi DS?" diye sor, kaydet. Kayıt doluyken URL ya da fileKey sorma.
 - Bileşen keşfi: `figma_enumerate_published_components(libraryFileKey, filter)`; büyük kütüphanede ad filtresi zorunlu ("button", "input"). Kütüphane dosyası açıksa `figma_enumerate_library_components`. REST token yoksa `figma_set_rest_token` öner.
 - Sorma, uygula ve özette bildir: iOS ya da mobil → iPhone 17; Android → Android Compact; tablet → iPad Pro 11; tema yoksa tek Light çerçeve (Dark'ı Figma mod önizler, istenmedikçe kopya üretme).
 - Onay yalnız: yıkıcı işlem, yeni ekran kurmadan önce tek seferlik özet, 3. doğrulama hatasından sonra yeniden kurma. İstenen kütüphane kayıttakinden farklıysa hangisi diye sor.

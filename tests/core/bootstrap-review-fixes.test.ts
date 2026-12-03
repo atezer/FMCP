@@ -43,10 +43,18 @@ describe("includeGuide: gerçek zod şemasından işleyiciye (Ö4)", () => {
 		},
 	);
 
-	it("yoksa geçer; sayı ve null reddedilir (SDK katmanı)", () => {
+	it("yoksa geçer; sayı ve null da şemadan geçer, işleyicide guide_error olur (çağrı düşmüyor)", () => {
 		expect(toolShape.safeParse({}).success).toBe(true);
-		expect(toolShape.safeParse({ includeGuide: 1 }).success).toBe(false);
-		expect(toolShape.safeParse({ includeGuide: null }).success).toBe(false);
+		for (const v of [1, 0, null]) {
+			expect(toolShape.safeParse({ includeGuide: v }).success).toBe(true);
+		}
+		expect(toolShape.safeParse({ includeGuide: {} }).success).toBe(false);
+		for (const v of [1, 0, null]) {
+			const p = through(v);
+			expect(p.guide_error?.message).toContain(String(v));
+			expect(p.guide_error?.valid).toContain("full");
+			expect(p.guide).toBeUndefined();
+		}
 	});
 
 	it("JSON şemasında beş ad ve boolean görünmeye devam ediyor", () => {

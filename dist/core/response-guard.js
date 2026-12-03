@@ -602,25 +602,39 @@ function treeLevels(roots) {
  * per-node, total and byte id budgets. Returns how many nodes were removed.
  */
 function cutChildrenAtLevel(roots, level, stats) {
-    let removedTotal = 0;
-    const walk = (node, at) => {
+    // Pass 1: detach the children of every node at `level`, remembering their ids. The counters
+    // from stages 1-4 also count ids that sat in the subtrees being deleted here, so pass 2
+    // rebuilds them from the markers that are still in the tree.
+    const cuts = [];
+    const collect = (node, at) => {
         if (!node || typeof node !== "object" || !Array.isArray(node.children))
             return;
         if (at < level) {
             for (const c of node.children)
-                walk(c, at + 1);
+                collect(c, at + 1);
             return;
         }
         if (at > level || node.children.length === 0)
             return;
+        cuts.push({
+            node,
+            removed: node.children.length,
+            newIds: node.children
+                .map((c) => (c && typeof c === "object" ? c.id : undefined))
+                .filter((id) => typeof id === "string"),
+        });
+        delete node.children;
+    };
+    for (const r of roots)
+        collect(r, 1);
+    recountIdStats(roots, stats);
+    // Pass 3: list the cut children's ids within the per-node, total and byte budgets.
+    let removedTotal = 0;
+    for (const { node, removed, newIds } of cuts) {
         const rec = node;
-        const removed = node.children.length;
         const prev = rec._childrenTruncated;
         const prevIds = Array.isArray(prev?.ids) ? prev?.ids : [];
         const prevCount = typeof prev?.count === "number" ? prev.count : 0;
-        const newIds = node.children
-            .map((c) => (c && typeof c === "object" ? c.id : undefined))
-            .filter((id) => typeof id === "string");
         const room = Math.max(0, Math.min(CHILD_IDS_PER_NODE_CAP - prevIds.length, CHILD_IDS_TOTAL_CAP - stats.idsKept));
         const kept = [];
         for (const id of newIds.slice(0, room)) {
@@ -636,18 +650,46 @@ function cutChildrenAtLevel(roots, level, stats) {
             marker.idsOmitted = count - ids.length;
         rec._childrenTruncated = marker;
         rec._childrenTruncatedCount = count;
-        delete node.children;
         stats.idsKept += kept.length;
-        stats.idsOmitted += removed - kept.length;
-        for (const id of kept) {
-            if (stats.prunedChildIds.length < 25)
-                stats.prunedChildIds.push(id);
-        }
         removedTotal += removed;
-    };
-    for (const r of roots)
-        walk(r, 1);
+    }
+    recountIdStats(roots, stats);
     return removedTotal;
+}
+/**
+ * Recompute the id counters (kept, bytes, omitted, sample) from the `_childrenTruncated`
+ * markers that are actually present in the trees, breadth-first like stage 1 wrote them.
+ */
+function recountIdStats(roots, stats) {
+    let kept = 0;
+    let bytes = 0;
+    let omitted = 0;
+    const sample = [];
+    const queue = [...roots];
+    for (let i = 0; i < queue.length; i++) {
+        const node = queue[i];
+        if (!node || typeof node !== "object")
+            continue;
+        const m = node._childrenTruncated;
+        if (m && typeof m === "object") {
+            const ids = Array.isArray(m.ids) ? m.ids : [];
+            kept += ids.length;
+            for (const id of ids) {
+                bytes += id.length + 3;
+                if (sample.length < 25)
+                    sample.push(id);
+            }
+            if (typeof m.idsOmitted === "number")
+                omitted += m.idsOmitted;
+        }
+        if (Array.isArray(node.children))
+            for (const c of node.children)
+                queue.push(c);
+    }
+    stats.idsKept = kept;
+    stats.idBytes = bytes;
+    stats.idsOmitted = omitted;
+    stats.prunedChildIds = sample;
 }
 /** True for objects that look like a Figma node (have a string `type`). */
 function isNodeLike(v) {

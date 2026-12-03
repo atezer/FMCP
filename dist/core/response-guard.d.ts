@@ -38,7 +38,7 @@ export interface TruncateResult {
 }
 /** What truncatePluginResponse removed — feeds the `_page` marker. */
 export interface PluginGuardInfo {
-    /** "prune-1".."prune-4" (node tree stages) or "generic". */
+    /** "prune-1".."prune-4" (node tree stages), "depth-cut" (whole levels cut off the bottom) or "generic". */
     stage: string;
     /** Field names removed from nodes (e.g. boundVariables). Empty when none. */
     droppedFields: string[];

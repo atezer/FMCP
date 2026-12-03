@@ -181,6 +181,24 @@ describe("older handlers send the structured failure fields", () => {
 		});
 	});
 
+	describe("the last two swallowing catches forget the entry too (closing review K-a)", () => {
+		it("postExecuteScan: a stalled getNodeByIdAsync on a created root leaves no entry", async () => {
+			const h = loadPlugin({ getNodeByIdAsync: hang });
+			fastBudgets(h);
+			const done = vm.runInContext("(function (r) { return postExecuteScan(r); })", h.ctx)({ createdNodeIds: ["9:9"] });
+			await done;
+			expect(memorySize(h)).toBe(0);
+		});
+
+		it("INSTANTIATE_COMPONENT: a stalled importComponentByKeyAsync (fallback to local) leaves no entry", async () => {
+			const h = loadPlugin({ importComponentByKeyAsync: hang, getNodeByIdAsync: async () => null });
+			fastBudgets(h);
+			h.clear();
+			await h.send({ type: "INSTANTIATE_COMPONENT", requestId: "i1", componentKey: "abc" });
+			expect(memorySize(h)).toBe(0);
+		});
+	});
+
 	describe("COMPONENT_ERROR carries the fields too (review K1)", () => {
 		it("a stalled GET_COMPONENT reply gets networkStalled + api + waitedMs, and the entry is consumed", async () => {
 			const h = loadPlugin({ getNodeByIdAsync: hang });

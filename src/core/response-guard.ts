@@ -50,7 +50,7 @@ export interface TruncateResult {
 
 /** What truncatePluginResponse removed — feeds the `_page` marker. */
 export interface PluginGuardInfo {
-	/** "prune-1".."prune-4" (node tree stages) or "generic". */
+	/** "prune-1".."prune-4" (node tree stages), "depth-cut" (whole levels cut off the bottom) or "generic". */
 	stage: string;
 	/** Field names removed from nodes (e.g. boundVariables). Empty when none. */
 	droppedFields: string[];
@@ -726,25 +726,39 @@ function cutChildrenAtLevel(
 	level: number,
 	stats: PruneStats,
 ): number {
-	let removedTotal = 0;
-	const walk = (node: PluginNode, at: number) => {
+	// Pass 1: detach the children of every node at `level`, remembering their ids. The counters
+	// from stages 1-4 also count ids that sat in the subtrees being deleted here, so pass 2
+	// rebuilds them from the markers that are still in the tree.
+	const cuts: { node: PluginNode; removed: number; newIds: string[] }[] = [];
+	const collect = (node: PluginNode, at: number) => {
 		if (!node || typeof node !== "object" || !Array.isArray(node.children))
 			return;
 		if (at < level) {
-			for (const c of node.children) walk(c, at + 1);
+			for (const c of node.children) collect(c, at + 1);
 			return;
 		}
 		if (at > level || node.children.length === 0) return;
+		cuts.push({
+			node,
+			removed: node.children.length,
+			newIds: node.children
+				.map((c) => (c && typeof c === "object" ? c.id : undefined))
+				.filter((id): id is string => typeof id === "string"),
+		});
+		delete (node as { children?: unknown }).children;
+	};
+	for (const r of roots) collect(r, 1);
+	recountIdStats(roots, stats);
+
+	// Pass 3: list the cut children's ids within the per-node, total and byte budgets.
+	let removedTotal = 0;
+	for (const { node, removed, newIds } of cuts) {
 		const rec = node as Record<string, unknown>;
-		const removed = node.children.length;
 		const prev = rec._childrenTruncated as
 			| { count?: number; ids?: string[]; idsOmitted?: number }
 			| undefined;
 		const prevIds = Array.isArray(prev?.ids) ? (prev?.ids as string[]) : [];
 		const prevCount = typeof prev?.count === "number" ? prev.count : 0;
-		const newIds = node.children
-			.map((c) => (c && typeof c === "object" ? c.id : undefined))
-			.filter((id): id is string => typeof id === "string");
 		const room = Math.max(
 			0,
 			Math.min(
@@ -764,16 +778,45 @@ function cutChildrenAtLevel(
 		if (ids.length < count) marker.idsOmitted = count - ids.length;
 		rec._childrenTruncated = marker;
 		rec._childrenTruncatedCount = count;
-		delete (node as { children?: unknown }).children;
 		stats.idsKept += kept.length;
-		stats.idsOmitted += removed - kept.length;
-		for (const id of kept) {
-			if (stats.prunedChildIds.length < 25) stats.prunedChildIds.push(id);
-		}
 		removedTotal += removed;
-	};
-	for (const r of roots) walk(r, 1);
+	}
+	recountIdStats(roots, stats);
 	return removedTotal;
+}
+
+/**
+ * Recompute the id counters (kept, bytes, omitted, sample) from the `_childrenTruncated`
+ * markers that are actually present in the trees, breadth-first like stage 1 wrote them.
+ */
+function recountIdStats(roots: PluginNode[], stats: PruneStats): void {
+	let kept = 0;
+	let bytes = 0;
+	let omitted = 0;
+	const sample: string[] = [];
+	const queue: PluginNode[] = [...roots];
+	for (let i = 0; i < queue.length; i++) {
+		const node = queue[i];
+		if (!node || typeof node !== "object") continue;
+		const m = (node as Record<string, unknown>)._childrenTruncated as
+			| { ids?: unknown; idsOmitted?: unknown }
+			| undefined;
+		if (m && typeof m === "object") {
+			const ids = Array.isArray(m.ids) ? (m.ids as string[]) : [];
+			kept += ids.length;
+			for (const id of ids) {
+				bytes += id.length + 3;
+				if (sample.length < 25) sample.push(id);
+			}
+			if (typeof m.idsOmitted === "number") omitted += m.idsOmitted;
+		}
+		if (Array.isArray(node.children))
+			for (const c of node.children) queue.push(c);
+	}
+	stats.idsKept = kept;
+	stats.idBytes = bytes;
+	stats.idsOmitted = omitted;
+	stats.prunedChildIds = sample;
 }
 
 /** True for objects that look like a Figma node (have a string `type`). */
