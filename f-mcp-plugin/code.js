@@ -500,7 +500,7 @@ console.error = function() { _pushLog('error', arguments); _origError.apply(cons
 // A budget/network failure (fmcpReadBudget) carries {networkStalled, api, waitedMs, restFallback?}. The nine
 // newer read handlers copy those fields into their reply; the many older catch blocks send only
 // `error: message`. Instead of editing each catch block, the failure fields are remembered per error
-// message and merged into the failed reply on its way through figma.ui.postMessage (one choke point).
+// message and merged into the failed reply on its way through fmcpPost (one choke point).
 // The message text itself never changes (an older bridge server matches on it).
 var FMCP_EXTRA_MEMORY_MAX = 40;
 var FMCP_EXTRA_MEMORY_TTL_MS = 120000;
@@ -531,17 +531,13 @@ function fmcpAttachFailureExtra(reply) {
   return reply;
 }
 
-try {
-  (function () {
-    var uiApi = figma.ui;
-    var rawPost = uiApi && uiApi.postMessage;
-    if (typeof rawPost !== 'function') return;
-    uiApi.postMessage = function (message, options) {
-      try { fmcpAttachFailureExtra(message); } catch (e) { /* never block a reply */ }
-      return rawPost.call(uiApi, message, options);
-    };
-  })();
-} catch (e) { /* the per-handler copies (read handlers, batch) still work */ }
+// Every reply to the UI goes through fmcpPost (never figma.ui.postMessage directly): Figma's API objects
+// may be read-only, so the choke point is an explicit function, not a patched method.
+function fmcpPost(message, options) {
+  try { fmcpAttachFailureExtra(message); } catch (e) { /* never block a reply */ }
+  if (options === undefined) return figma.ui.postMessage(message);
+  return figma.ui.postMessage(message, options);
+}
 
 console.log('🌉 [F-MCP ATezer Bridge] Plugin loaded and ready');
 
@@ -552,7 +548,7 @@ figma.showUI(__html__, { width: 200, height: 96, visible: true, themeColors: tru
 // figma.fileKey dosya tam yüklenmeden undefined olabilir — kimlik gelene kadar
 // artan aralıklarla yeniden dene, gelince son bir kez gönder ve dur.
 function sendFileIdentity() {
-  figma.ui.postMessage({
+  fmcpPost({
     type: 'FILE_IDENTITY',
     fileKey: figma.fileKey || null,
     fileName: figma.root.name || null
@@ -573,7 +569,7 @@ var IDENTITY_RETRY_DELAYS = [1000, 3000, 8000, 20000, 60000];
   try {
     var saved = await figma.clientStorage.getAsync('figmaRestToken');
     if (saved && typeof saved === 'object' && saved.token) {
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RESTORE_TOKEN',
         token: saved.token,
         savedAt: saved.savedAt || 0,
@@ -594,7 +590,7 @@ var IDENTITY_RETRY_DELAYS = [1000, 3000, 8000, 20000, 60000];
     // FigJam does not support figma.variables API
     if (!figma.variables || typeof figma.variables.getLocalVariablesAsync !== 'function') {
       console.log('🌉 [F-MCP ATezer Bridge] Variables API not available (FigJam or limited editor), skipping variable load');
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'VARIABLES_DATA',
         data: {
           success: true,
@@ -624,7 +620,7 @@ var IDENTITY_RETRY_DELAYS = [1000, 3000, 8000, 20000, 60000];
     };
 
     // Send to UI via postMessage
-    figma.ui.postMessage({
+    fmcpPost({
       type: 'VARIABLES_DATA',
       data: variablesData
     });
@@ -634,7 +630,7 @@ var IDENTITY_RETRY_DELAYS = [1000, 3000, 8000, 20000, 60000];
 
   } catch (error) {
     console.error('🌉 [F-MCP ATezer Bridge] Error fetching variables:', error);
-    figma.ui.postMessage({
+    fmcpPost({
       type: 'ERROR',
       error: error.message || String(error)
     });
@@ -1882,7 +1878,7 @@ async function fmcpRunReadHandler(msg) {
     var uiTimeout = FMCP_READ_UI_TIMEOUTS[msg.type];
     if (typeof uiTimeout === 'number') msg.__fmcpDeadline = Date.now() + uiTimeout - FMCP_READ_DEADLINE_MARGIN_MS;
     var data = await FMCP_READ_HANDLERS[msg.type](msg);
-    figma.ui.postMessage({ type: resultType, requestId: msg.requestId, success: true, data: data });
+    fmcpPost({ type: resultType, requestId: msg.requestId, success: true, data: data });
   } catch (error) {
     var failure = { type: resultType, requestId: msg.requestId, success: false, error: error && error.message ? error.message : String(error) };
     var extra = error && error.fmcpExtra;
@@ -1891,7 +1887,7 @@ async function fmcpRunReadHandler(msg) {
         if (Object.prototype.hasOwnProperty.call(extra, k) && k !== 'type' && k !== 'requestId' && k !== 'success' && k !== 'error') failure[k] = extra[k];
       }
     }
-    figma.ui.postMessage(failure);
+    fmcpPost(failure);
   }
 }
 
@@ -1906,10 +1902,10 @@ figma.ui.onmessage = async (msg) => {
         savedAt: Date.now(),
         expiresAt: msg.expiresAt || 0
       });
-      figma.ui.postMessage({ type: 'TOKEN_SAVED', success: true });
+      fmcpPost({ type: 'TOKEN_SAVED', success: true });
       console.log('🌉 [F-MCP] Token saved to clientStorage');
     } catch (e) {
-      figma.ui.postMessage({ type: 'TOKEN_SAVED', success: false, error: String(e) });
+      fmcpPost({ type: 'TOKEN_SAVED', success: false, error: String(e) });
     }
     return;
   }
@@ -1917,16 +1913,16 @@ figma.ui.onmessage = async (msg) => {
     // Authoritative stored token (another plugin window may have changed it). Goes back to our own UI only.
     var cur = null;
     try { cur = await figma.clientStorage.getAsync('figmaRestToken'); } catch (e) { /* none */ }
-    figma.ui.postMessage({ type: 'TOKEN_CURRENT', token: cur && cur.token ? cur.token : null, expiresAt: cur && cur.expiresAt ? cur.expiresAt : 0 });
+    fmcpPost({ type: 'TOKEN_CURRENT', token: cur && cur.token ? cur.token : null, expiresAt: cur && cur.expiresAt ? cur.expiresAt : 0 });
     return;
   }
   if (msg.type === 'DELETE_TOKEN') {
     try {
       await figma.clientStorage.deleteAsync('figmaRestToken');
-      figma.ui.postMessage({ type: 'TOKEN_DELETED', success: true });
+      fmcpPost({ type: 'TOKEN_DELETED', success: true });
       console.log('🌉 [F-MCP] Token deleted from clientStorage');
     } catch (e) {
-      figma.ui.postMessage({ type: 'TOKEN_DELETED', success: false });
+      fmcpPost({ type: 'TOKEN_DELETED', success: false });
     }
     return;
   }
@@ -1962,7 +1958,7 @@ figma.ui.onmessage = async (msg) => {
         }
       }
     } catch (e) { /* none */ }
-    figma.ui.postMessage({ type: 'PREFS_LOADED', prefs: loaded });
+    fmcpPost({ type: 'PREFS_LOADED', prefs: loaded });
     return;
   }
   if (msg.type === 'RESIZE_UI') {
@@ -2330,7 +2326,7 @@ figma.ui.onmessage = async (msg) => {
         var syntaxCtx = fmcpFileContext();
         if (syntaxCtx) syntaxResp.fileContext = syntaxCtx;
         fmcpAttachPrevious(syntaxResp, execPrevious);
-        figma.ui.postMessage(syntaxResp);
+        fmcpPost(syntaxResp);
         return;
       }
 
@@ -2423,7 +2419,7 @@ figma.ui.onmessage = async (msg) => {
         _postExecuteScan: postScan // v1.9.6: BLOCKING signal source for server
       };
       fmcpAttachPrevious(okResp, execPrevious);
-      figma.ui.postMessage(okResp);
+      fmcpPost(okResp);
 
     } catch (error) {
       // Kod hiç başlatılamadıysa (ör. msg.code yok) kayıt asılı kalmasın
@@ -2465,7 +2461,7 @@ figma.ui.onmessage = async (msg) => {
       var errCtx = fmcpFileContext();
       if (errCtx) errResp.fileContext = errCtx;
       fmcpAttachPrevious(errResp, execPrevious);
-      figma.ui.postMessage(errResp);
+      fmcpPost(errResp);
     }
   }
 
@@ -2502,7 +2498,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Variable updated successfully');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'UPDATE_VARIABLE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2511,7 +2507,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Update variable error:', error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'UPDATE_VARIABLE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -2588,7 +2584,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Variable created:', variable.id);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CREATE_VARIABLE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2610,7 +2606,7 @@ figma.ui.onmessage = async (msg) => {
         error: error.message || String(error)
       };
       if (cvRolledBack) cvErrResp.variableRemoved = true;
-      figma.ui.postMessage(cvErrResp);
+      fmcpPost(cvErrResp);
     }
   }
 
@@ -2638,7 +2634,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Collection created:', collection.id);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CREATE_VARIABLE_COLLECTION_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2647,7 +2643,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Create collection error:', error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CREATE_VARIABLE_COLLECTION_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -2677,7 +2673,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Variable deleted');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'DELETE_VARIABLE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2686,7 +2682,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Delete variable error:', error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'DELETE_VARIABLE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -2717,7 +2713,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Collection deleted');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'DELETE_VARIABLE_COLLECTION_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2726,7 +2722,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Delete collection error:', error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'DELETE_VARIABLE_COLLECTION_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -2752,7 +2748,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Variable renamed from "' + oldName + '" to "' + msg.newName + '"');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RENAME_VARIABLE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2762,7 +2758,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Rename variable error:', error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RENAME_VARIABLE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -2788,7 +2784,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Mode "' + msg.modeName + '" added with ID:', newModeId);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'ADD_MODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2801,7 +2797,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Add mode error:', error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'ADD_MODE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -2833,7 +2829,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Mode renamed from "' + oldName + '" to "' + msg.newName + '"');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RENAME_MODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2843,7 +2839,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Rename mode error:', error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RENAME_MODE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -2860,7 +2856,7 @@ figma.ui.onmessage = async (msg) => {
       console.log('🌉 [F-MCP ATezer Bridge] Refreshing variables data...');
 
       if (!figma.variables || typeof figma.variables.getLocalVariablesAsync !== 'function') {
-        figma.ui.postMessage({
+        fmcpPost({
           type: 'REFRESH_VARIABLES_RESULT',
           requestId: msg.requestId,
           success: true,
@@ -2881,13 +2877,13 @@ figma.ui.onmessage = async (msg) => {
       };
 
       // Update the UI's cached data
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'VARIABLES_DATA',
         data: variablesData
       });
 
       // Also send as a response to the request
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'REFRESH_VARIABLES_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -2898,7 +2894,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Refresh variables error:', error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'REFRESH_VARIABLES_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -2962,7 +2958,7 @@ figma.ui.onmessage = async (msg) => {
       console.log(`🌉 [F-MCP ATezer Bridge] Component data ready. Has description: ${!!componentData.component.description}, annotations: ${componentData.component.annotations.length}`);
 
       // Send to UI
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'COMPONENT_DATA',
         requestId: msg.requestId, // Echo back the request ID
         data: componentData
@@ -2970,7 +2966,7 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error(`🌉 [F-MCP ATezer Bridge] Error fetching component:`, error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'COMPONENT_ERROR',
         requestId: msg.requestId,
         error: error.message || String(error)
@@ -3189,7 +3185,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Found ' + components.length + ' components and ' + componentSets.length + ' component sets');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_LOCAL_COMPONENTS_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3209,7 +3205,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Get local components error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_LOCAL_COMPONENTS_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -3420,7 +3416,7 @@ figma.ui.onmessage = async (msg) => {
         out.notes.push('Components are from the current file (local + published keys via component.key).');
       }
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SEARCH_LIBRARY_ASSETS_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3428,7 +3424,7 @@ figma.ui.onmessage = async (msg) => {
       });
     } catch (error) {
       var emsg = error && error.message ? error.message : String(error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SEARCH_LIBRARY_ASSETS_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -3481,7 +3477,7 @@ figma.ui.onmessage = async (msg) => {
         throw new Error('Provide nodeIds array or set scanCurrentPage=true');
       }
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_CODE_CONNECT_HINTS_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3492,7 +3488,7 @@ figma.ui.onmessage = async (msg) => {
       });
     } catch (error2) {
       var emsg2 = error2 && error2.message ? error2.message : String(error2);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_CODE_CONNECT_HINTS_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -3691,7 +3687,7 @@ figma.ui.onmessage = async (msg) => {
       if (instVariantFallback) instResult.variantFallback = true;
       if (instParentMissing) instResult.parentMissing = true;
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'INSTANTIATE_COMPONENT_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3715,7 +3711,7 @@ figma.ui.onmessage = async (msg) => {
         error: errorMsg
       };
       if (instOrphanRemoved) instErrResp.orphanRemoved = true;
-      figma.ui.postMessage(instErrResp);
+      fmcpPost(instErrResp);
     }
   }
 
@@ -3744,7 +3740,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Description set successfully');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_DESCRIPTION_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3754,7 +3750,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Set description error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_DESCRIPTION_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -3795,7 +3791,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Property added:', propertyNameWithId);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'ADD_COMPONENT_PROPERTY_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3805,7 +3801,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Add component property error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'ADD_COMPONENT_PROPERTY_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -3834,7 +3830,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Property edited:', propertyNameWithId);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'EDIT_COMPONENT_PROPERTY_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3844,7 +3840,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Edit component property error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'EDIT_COMPONENT_PROPERTY_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -3873,7 +3869,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Property deleted');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'DELETE_COMPONENT_PROPERTY_RESULT',
         requestId: msg.requestId,
         success: true
@@ -3882,7 +3878,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Delete component property error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'DELETE_COMPONENT_PROPERTY_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -3915,7 +3911,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Node resized to:', msg.width, 'x', msg.height);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RESIZE_NODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3925,7 +3921,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Resize node error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RESIZE_NODE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -3955,7 +3951,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Node moved to:', msg.x, ',', msg.y);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'MOVE_NODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -3965,7 +3961,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Move node error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'MOVE_NODE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -4008,7 +4004,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Fills set successfully');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_FILLS_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -4018,7 +4014,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Set fills error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_FILLS_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -4064,7 +4060,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Strokes set successfully');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_STROKES_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -4074,7 +4070,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Set strokes error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_STROKES_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -4103,7 +4099,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Opacity set to:', node.opacity);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_OPACITY_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -4113,7 +4109,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Set opacity error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_OPACITY_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -4142,7 +4138,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Corner radius set to:', msg.radius);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_CORNER_RADIUS_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -4152,7 +4148,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Set corner radius error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_NODE_CORNER_RADIUS_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -4181,7 +4177,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Node cloned:', clonedNode.id);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CLONE_NODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -4191,7 +4187,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Clone node error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CLONE_NODE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -4329,7 +4325,7 @@ figma.ui.onmessage = async (msg) => {
         }
       }
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CLONE_SCREEN_TO_DEVICE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -4374,7 +4370,7 @@ figma.ui.onmessage = async (msg) => {
         }
       }
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CLONE_SCREEN_TO_DEVICE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -4802,11 +4798,11 @@ figma.ui.onmessage = async (msg) => {
         }
       }
 
-      figma.ui.postMessage(response);
+      fmcpPost(response);
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP] Validate screen error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'VALIDATE_SCREEN_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -4992,7 +4988,7 @@ figma.ui.onmessage = async (msg) => {
         console.log('🌉 [F-MCP v1.9.7] Phase 2 done — 3 components created');
       }
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CREATE_MINI_DS_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5011,7 +5007,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP v1.9.7] CREATE_MINI_DS error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CREATE_MINI_DS_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5038,7 +5034,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Node deleted');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'DELETE_NODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5048,7 +5044,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Delete node error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'DELETE_NODE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5074,7 +5070,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Node renamed from "' + oldName + '" to "' + msg.newName + '"');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RENAME_NODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5084,7 +5080,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Rename node error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'RENAME_NODE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5144,7 +5140,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Text content set');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_TEXT_CONTENT_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5161,7 +5157,7 @@ figma.ui.onmessage = async (msg) => {
         error: errorMsg
       };
       if (error && error.missingFonts) textErrResult.missingFonts = error.missingFonts;
-      figma.ui.postMessage(textErrResult);
+      fmcpPost(textErrResult);
     }
   }
 
@@ -5248,7 +5244,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge] Child node created:', newNode.id);
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CREATE_CHILD_NODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5266,7 +5262,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Create child node error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CREATE_CHILD_NODE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5307,7 +5303,7 @@ figma.ui.onmessage = async (msg) => {
       // No export. Just metadata.
       if (returnMode === 'summary') {
         var rootSummary = await buildNodeSummary(node, /*depth*/ 2);
-        figma.ui.postMessage({
+        fmcpPost({
           type: 'CAPTURE_SCREENSHOT_RESULT',
           requestId: msg.requestId,
           success: true,
@@ -5320,7 +5316,7 @@ figma.ui.onmessage = async (msg) => {
       // ---------- v1.9.5 MODE: regions (children strategy) ----------
       if (returnMode === 'regions' && regionStrategy === 'children') {
         if (!node.children || node.children.length === 0) {
-          figma.ui.postMessage({
+          fmcpPost({
             type: 'CAPTURE_SCREENSHOT_RESULT',
             requestId: msg.requestId,
             success: false,
@@ -5357,7 +5353,7 @@ figma.ui.onmessage = async (msg) => {
             });
           }
         }
-        figma.ui.postMessage({
+        fmcpPost({
           type: 'CAPTURE_SCREENSHOT_RESULT',
           requestId: msg.requestId,
           success: true,
@@ -5380,7 +5376,7 @@ figma.ui.onmessage = async (msg) => {
       if (returnMode === 'regions' && regionStrategy === 'slices') {
         // Figma exportAsync does not support crop regions natively.
         // Fallback: return a warning + single full image export.
-        figma.ui.postMessage({
+        fmcpPost({
           type: 'CAPTURE_SCREENSHOT_RESULT',
           requestId: msg.requestId,
           success: false,
@@ -5400,7 +5396,7 @@ figma.ui.onmessage = async (msg) => {
 
       console.log('🌉 [F-MCP ATezer Bridge v1.9.5] Screenshot captured:', bytes.length, 'bytes (' + format + ' @' + scale + 'x)');
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CAPTURE_SCREENSHOT_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5421,7 +5417,7 @@ figma.ui.onmessage = async (msg) => {
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Screenshot capture error:', errorMsg);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'CAPTURE_SCREENSHOT_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5508,7 +5504,7 @@ figma.ui.onmessage = async (msg) => {
         throw fmcpReadFail('Batch export is ' + exportedBytes + ' bytes, over the ' + FMCP_READ_MAX_TRANSFER + ' byte transfer limit. Not returned.', { tooLarge: true, sizeBytes: exportedBytes, limitBytes: FMCP_READ_MAX_TRANSFER });
       }
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'BATCH_EXPORT_NODES_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5528,7 +5524,7 @@ figma.ui.onmessage = async (msg) => {
           if (Object.prototype.hasOwnProperty.call(error.fmcpExtra, bk) && bk !== 'type' && bk !== 'requestId' && bk !== 'success' && bk !== 'error') batchFail[bk] = error.fmcpExtra[bk];
         }
       }
-      figma.ui.postMessage(batchFail);
+      fmcpPost(batchFail);
     }
   }
 
@@ -5612,7 +5608,7 @@ figma.ui.onmessage = async (msg) => {
       if (sipSkipped.length > 0) sipInstance.skipped = sipSkipped;
       if (sipAmbiguous.length > 0) sipInstance.ambiguous = sipAmbiguous;
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SET_INSTANCE_PROPERTIES_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5630,7 +5626,7 @@ figma.ui.onmessage = async (msg) => {
       };
       if (sipSkipped.length > 0) sipErrResp.skipped = sipSkipped;
       if (sipAmbiguous.length > 0) sipErrResp.ambiguous = sipAmbiguous;
-      figma.ui.postMessage(sipErrResp);
+      fmcpPost(sipErrResp);
     }
   }
 
@@ -5667,7 +5663,7 @@ figma.ui.onmessage = async (msg) => {
         children: figma.root.children ? (await Promise.all(figma.root.children.map(function(p) { return buildNodePayload(p, 1, depth, opts); }))).filter(Boolean) : []
       };
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_DOCUMENT_STRUCTURE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5677,7 +5673,7 @@ figma.ui.onmessage = async (msg) => {
       });
     } catch (error) {
       var errMsg = error && error.message ? error.message : String(error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_DOCUMENT_STRUCTURE_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5693,7 +5689,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       var nodeId = msg.nodeId;
       if (!nodeId) {
-        figma.ui.postMessage({
+        fmcpPost({
           type: 'GET_NODE_CONTEXT_RESULT',
           requestId: msg.requestId,
           success: false,
@@ -5702,7 +5698,7 @@ figma.ui.onmessage = async (msg) => {
       } else {
         var targetNode = await fmcpNodeById(nodeId);
         if (!targetNode) {
-          figma.ui.postMessage({
+          fmcpPost({
             type: 'GET_NODE_CONTEXT_RESULT',
             requestId: msg.requestId,
             success: false,
@@ -5729,7 +5725,7 @@ figma.ui.onmessage = async (msg) => {
           if (depthReqNode.deepRead) optsNode._budget = fmcpDeepBudget(msg);
 
           var nodeTree = await buildNodePayload(targetNode, 0, depthNode, optsNode);
-          figma.ui.postMessage({
+          fmcpPost({
             type: 'GET_NODE_CONTEXT_RESULT',
             requestId: msg.requestId,
             success: true,
@@ -5741,7 +5737,7 @@ figma.ui.onmessage = async (msg) => {
       }
     } catch (error) {
       var errMsg = error && error.message ? error.message : String(error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_NODE_CONTEXT_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5755,7 +5751,7 @@ figma.ui.onmessage = async (msg) => {
   else if (msg.type === 'GET_CONSOLE_LOGS') {
     var limit = Math.min(Math.max(1, parseInt(msg.limit, 10) || 50), 200);
     var slice = __consoleLogBuffer.slice(-limit);
-    figma.ui.postMessage({
+    fmcpPost({
       type: 'CONSOLE_LOGS_RESULT',
       requestId: msg.requestId,
       success: true,
@@ -5767,7 +5763,7 @@ figma.ui.onmessage = async (msg) => {
   else if (msg.type === 'CLEAR_CONSOLE') {
     __consoleLogBuffer.length = 0;
     __consoleLogDropped = 0;
-    figma.ui.postMessage({
+    fmcpPost({
       type: 'CLEAR_CONSOLE_RESULT',
       requestId: msg.requestId,
       success: true
@@ -5797,7 +5793,7 @@ figma.ui.onmessage = async (msg) => {
         failed.push({ name: it.name, error: e.message || String(e) });
       }
     }
-    figma.ui.postMessage({
+    fmcpPost({
       type: 'BATCH_CREATE_VARIABLES_RESULT',
       requestId: msg.requestId,
       success: true,
@@ -5821,7 +5817,7 @@ figma.ui.onmessage = async (msg) => {
         failed.push({ variableId: u.variableId, error: e.message || String(e) });
       }
     }
-    figma.ui.postMessage({
+    fmcpPost({
       type: 'BATCH_UPDATE_VARIABLES_RESULT',
       requestId: msg.requestId,
       success: true,
@@ -5869,7 +5865,7 @@ figma.ui.onmessage = async (msg) => {
         }
         createdVarIds.push(variable.id);
       }
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SETUP_DESIGN_TOKENS_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5885,7 +5881,7 @@ figma.ui.onmessage = async (msg) => {
         }
         try { collection.remove(); } catch (ignore) {}
       }
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'SETUP_DESIGN_TOKENS_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5912,14 +5908,14 @@ figma.ui.onmessage = async (msg) => {
       }
       if (!parent || !parent.appendChild) throw new Error('Parent does not support children');
       var componentSet = figma.combineAsVariants(nodes, parent);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'ARRANGE_COMPONENT_SET_RESULT',
         requestId: msg.requestId,
         success: true,
         data: { nodeId: componentSet.id, name: componentSet.name }
       });
     } catch (err) {
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'ARRANGE_COMPONENT_SET_RESULT',
         requestId: msg.requestId,
         success: false,
@@ -5989,7 +5985,7 @@ figma.ui.onmessage = async (msg) => {
         }
       }
 
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_LOCAL_STYLES_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -5997,7 +5993,7 @@ figma.ui.onmessage = async (msg) => {
       });
     } catch (error) {
       var errMsg = error && error.message ? error.message : String(error);
-      figma.ui.postMessage({
+      fmcpPost({
         type: 'GET_LOCAL_STYLES_RESULT',
         requestId: msg.requestId,
         success: false,
