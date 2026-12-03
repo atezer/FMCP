@@ -175,3 +175,35 @@ describe("skill-guide", () => {
 		expect(text.startsWith("---")).toBe(false);
 	});
 });
+
+describe("getBootstrap — ilk cagri adla gelirse oz kaybolmaz", () => {
+	it("essentials kipinde ilk cagri skill adiyla: tam metin + oz", () => {
+		const first = make().getBootstrap({ includeGuide: "figma-canvas-ops" });
+		expect(first.guide?.skill).toBe("figma-canvas-ops");
+		expect(first.embedded_skills).toHaveLength(8000);
+	});
+
+	it("essentials kipinde ilk cagri gecersiz adla: hata notu + oz", () => {
+		const first = make().getBootstrap({
+			includeGuide: "yok" as unknown as true,
+		});
+		expect(first.guide_error).toBeDefined();
+		expect(first.embedded_skills).toHaveLength(8000);
+	});
+
+	it("lean kipinde ilk cagri skill adiyla: oz eklenmez", () => {
+		const first = make("lean").getBootstrap({
+			includeGuide: "figma-canvas-ops",
+		});
+		expect(first.guide?.content).toBeDefined();
+		expect(first.embedded_skills).toBeUndefined();
+	});
+
+	it("ikinci cagri skill adiyla: yalniz tam metin", () => {
+		const inj = make();
+		inj.getBootstrap();
+		const second = inj.getBootstrap({ includeGuide: "figma-canvas-ops" });
+		expect(second.guide?.content).toBeDefined();
+		expect(second.embedded_skills).toBeUndefined();
+	});
+});

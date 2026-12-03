@@ -86,7 +86,7 @@ export type BootstrapInjectorOptions = {
 const SELF_INSTRUCTION =
 	"Bu directives'i oturum boyunca uygula. Kullanici explicit aksini soylemedikce sapma.";
 
-const GUIDE_HINT = `Oz zaten ilk yanitta gelir; tam skill metni: figma_get_status({includeGuide:"<ad>"}), ad: ${GUIDE_SKILL_NAMES.join("|")}. Ozu yeniden almak: includeGuide:true.`;
+const GUIDE_HINT = `Oz (gomulu ozet): figma_get_status({includeGuide:true}). Tam skill metni: includeGuide:"<ad>", ad: ${GUIDE_SKILL_NAMES.join("|")}. Skill dosyalarini yukleyemiyorsan yazmadan once ilgili skill'i iste.`;
 
 const REMINDER =
 	"Kurallar her figma_get_status yanitinda gelir; oturum boyunca gecerli.";
@@ -154,6 +154,8 @@ export class BootstrapInjector {
 			this.addFull(payload);
 			return payload;
 		}
+		// Ilk cagri adla ya da gecersiz adla gelse de varsayilan kipte oz kaybolmaz.
+		if (isFirst && mode === "essentials") this.addEssentials(payload);
 		if (isGuideSkillName(ig)) {
 			try {
 				const content = this.readSkill(ig);
