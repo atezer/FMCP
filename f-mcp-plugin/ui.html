@@ -20,6 +20,7 @@
       --fmcp-clear-bg: rgba(255,100,100,0.15);
       --fmcp-clear-border: rgba(255,100,100,0.2);
       --fmcp-clear-text: rgba(255,100,100,0.8);
+      --fmcp-warn-text: #f5a623;
     }
 
     * {
@@ -86,6 +87,21 @@
 
     .status-indicator.error {
       background: #f24822;
+    }
+
+    .status-indicator.warn {
+      background: #f5a623;
+    }
+
+    .conn-list { max-height: 120px; overflow-y: auto; }
+    .conn-row { padding: 2px 0; }
+    .conn-main { color: var(--fmcp-text-secondary); word-break: break-word; }
+    .conn-note { color: var(--fmcp-warn-text); font-size: 10px; line-height: 1.4; }
+    .conn-info { color: var(--fmcp-text-muted); font-size: 10px; line-height: 1.4; }
+    .token-link {
+      font-size: 11px; padding: 1px 6px; background: var(--fmcp-bg-subtle);
+      border: 1px solid var(--fmcp-border-light); border-radius: 3px;
+      color: var(--fmcp-text-select); cursor: pointer; flex-shrink: 0;
     }
 
     @keyframes pulse {
@@ -211,6 +227,7 @@
       --fmcp-clear-bg: rgba(220,50,50,0.1);
       --fmcp-clear-border: rgba(220,50,50,0.2);
       --fmcp-clear-text: rgba(200,50,50,0.85);
+      --fmcp-warn-text: #a86400;
     }
     @media (prefers-color-scheme: light) {
       :root:not(.figma-dark) {
@@ -230,6 +247,7 @@
         --fmcp-clear-bg: rgba(220,50,50,0.1);
         --fmcp-clear-border: rgba(220,50,50,0.2);
         --fmcp-clear-text: rgba(200,50,50,0.85);
+        --fmcp-warn-text: #a86400;
       }
     }
     .figma-light body,
@@ -333,34 +351,30 @@
 </head>
 <body>
   <div class="bridge-row">
-    <div class="bridge-status" id="status-container" title="'no server': MCP bridge çalıştığından emin olun. Browser Figma'da da çalışır (aynı makinede localhost, uzakta IP girin).">
+    <div class="bridge-status" id="status-container" title="'no server': MCP köprüsünün çalıştığından emin olun. Eklenti yalnız bu bilgisayardaki (localhost) köprülere bağlanır.">
       <div class="status-indicator loading" id="status-dot"></div>
       <div class="status-text">
         <span class="label">MCP</span>
         <span class="state" id="status-state">connecting</span>
-        <span id="status-info-btn" onclick="var p=document.getElementById('connections-panel');if(p){p.style.display=p.style.display==='block'?'none':'block';requestUiResize();}" style="display:none;cursor:pointer;margin-left:4px;font-size:11px;width:15px;height:15px;border-radius:50%;border:1px solid var(--fmcp-border-faint);color:var(--fmcp-text-tertiary);text-align:center;line-height:15px;user-select:none;">i</span>
+        <span id="status-info-btn" onclick="toggleConnectionsPanel()" style="display:none;cursor:pointer;margin-left:4px;font-size:11px;width:15px;height:15px;border-radius:50%;border:1px solid var(--fmcp-border-faint);color:var(--fmcp-text-tertiary);text-align:center;line-height:15px;user-select:none;">i</span>
       </div>
     </div>
     <div id="connections-panel" style="display:none;padding:6px 10px;background:var(--fmcp-bg-panel);border-radius:5px;font-size:11px;color:var(--fmcp-text-tertiary);line-height:1.6;">
-      <div id="connections-panel-list">—</div>
+      <div style="margin-bottom:2px;">Bağlı köprüler · her satır ayrı bir AI oturumu</div>
+      <div id="connections-panel-list" class="conn-list">—</div>
     </div>
     <div class="advanced-wrap">
       <button id="advanced-toggle" class="advanced-toggle" type="button">Advanced</button>
-      <span id="advanced-state" class="advanced-state">otomatik bağlantı aktif</span>
+      <span id="advanced-state" class="advanced-state">otomatik bağlantı açık</span>
     </div>
     <div id="advanced-panel" class="advanced-panel">
-      <div class="bridge-host" title="Host: localhost (aynı makine) veya IP adresi (uzak makine). Browser Figma'da da çalışır.">
+      <div class="bridge-host" title="Eklenti yalnız bu bilgisayardaki köprülere bağlanabilir (localhost). Başka bir makinenin adresi çalışmaz.">
         <label for="mcp-host">Host</label>
-        <input type="text" id="mcp-host" value="localhost" placeholder="localhost" aria-label="MCP bridge host (localhost veya IP)" />
+        <input type="text" id="mcp-host" value="localhost" placeholder="localhost" aria-label="MCP bridge host (yalnız localhost desteklenir)" />
       </div>
-      <div class="bridge-port" title="Port otomatik bulunur (5454-5470). Elle değiştirmeniz gerekmez — sadece sorun yaşarsanız kullanın.">
-        <label for="mcp-port">Port</label>
-        <input type="number" id="mcp-port" min="5454" max="5470" value="5454" aria-label="MCP bridge port (auto fallback 5454-5470)" title="Normalde değiştirmeniz gerekmez. Elle değiştirirseniz otomatik tarama durur — Advanced'ı kapatarak sıfırlayabilirsiniz." />
-      </div>
-      <div id="port-switcher" style="display:flex;align-items:center;gap:4px;margin-top:4px;">
-        <button type="button" id="port-prev" onclick="switchActivePort(-1)" style="font-size:12px;padding:1px 5px;background:var(--fmcp-bg-subtle);border:1px solid var(--fmcp-border-light);border-radius:3px;color:var(--fmcp-text-secondary);cursor:pointer;">◀</button>
-        <span id="port-label" style="font-size:12px;color:var(--fmcp-text-tertiary);flex:1;text-align:center;">—</span>
-        <button type="button" id="port-next" onclick="switchActivePort(1)" style="font-size:12px;padding:1px 5px;background:var(--fmcp-bg-subtle);border:1px solid var(--fmcp-border-light);border-radius:3px;color:var(--fmcp-text-secondary);cursor:pointer;">▶</button>
+      <div class="bridge-port" title="Portlar (5454-5470) otomatik taranır; bulunan her köprüye bağlanılır. Bu kutu isteği ya da token'ı yönlendirmez.">
+        <label for="mcp-port">Yalnız port</label>
+        <input type="number" id="mcp-port" min="5454" max="5470" value="5454" aria-label="MCP bridge port (auto fallback 5454-5470)" title="Normalde gerekmez. Yazarsanız eklenti yalnız bu porta bağlanır, otomatik tarama durur. Bu kutu AI isteklerini ya da token'ı yönlendirmez. Sıfırlamak için Advanced'ı kapatın." />
       </div>
       <div class="api-token-section" style="margin-top:8px;border-top:1px solid var(--fmcp-border-subtle);padding-top:8px;">
         <div style="display:flex;align-items:center;gap:6px;">
@@ -374,7 +388,12 @@
           </select>
           <button type="button" id="clear-token" style="font-size:12px;padding:2px 6px;background:var(--fmcp-clear-bg);border:1px solid var(--fmcp-clear-border);border-radius:3px;color:var(--fmcp-clear-text);cursor:pointer;" title="Token'ı temizle">x</button>
         </div>
-        <div id="token-status" style="font-size:12px;color:var(--fmcp-text-muted);margin-top:3px;display:none;"></div>
+        <div style="display:flex;align-items:center;gap:6px;margin-top:3px;">
+          <div id="token-status" style="font-size:12px;color:var(--fmcp-text-muted);display:none;"></div>
+          <button type="button" id="replace-token" class="token-link" style="display:none;" title="Eski token yeni biri kaydedilene kadar silinmez">Değiştir</button>
+        </div>
+        <div id="token-sent-info" style="font-size:11px;color:var(--fmcp-text-muted);margin-top:2px;display:none;"></div>
+        <div id="token-scope-note" style="font-size:10px;color:var(--fmcp-text-dim);margin-top:2px;line-height:1.4;display:none;">Yetkiler (kapsamlar) token oluşturulurken belirlenir; değiştirmek için Figma'da yeni token üretip burada Değiştir'e basın.</div>
         <div id="token-expiry-info" style="font-size:11px;color:var(--fmcp-text-dim);margin-top:2px;display:none;"></div>
         <div id="token-expiry-note" style="font-size:10px;color:var(--fmcp-text-ghost);margin-top:1px;display:none;">Figma'daki token suresiyle eslestiginden emin olun</div>
         <div id="rate-limit-bar" style="display:none;margin-top:4px;">
@@ -423,7 +442,7 @@
     window.__figmaFileName = null;
     // v1.8.0+: Plugin version reported in WebSocket "ready" handshake.
     // Keep in sync with package.json, src/core/version.ts, f-mcp-plugin/code.js.
-    var FMCP_PLUGIN_VERSION = '1.10.1';
+    var FMCP_PLUGIN_VERSION = '1.10.2';
 
     // v1.9.2+ Startup log — Figma plugin iframe'de yeni kod yüklendiğini doğrulamak için.
     // Console'da bu log görünüyorsa plugin güncel. Görünmüyorsa iframe eski kopyayı tutuyor
@@ -433,12 +452,12 @@
     let requestIdCounter = 0;
 
     // UI update helper
-    function updateStatus(state, isActive, isError) {
+    function updateStatus(state, isActive, isError, isWarn) {
       const dot = document.getElementById('status-dot');
       const stateText = document.getElementById('status-state');
       const infoBtn = document.getElementById('status-info-btn');
 
-      dot.className = 'status-indicator ' + (isError ? 'error' : (isActive ? 'active' : 'loading'));
+      dot.className = 'status-indicator ' + (isError ? 'error' : (isActive ? (isWarn ? 'warn' : 'active') : 'loading'));
       stateText.textContent = state;
       if (infoBtn) infoBtn.style.display = isActive ? 'inline-block' : 'none';
       requestUiResize();
@@ -496,7 +515,13 @@
 
     window.executeCode = (code, timeout) => {
       return window.sendPluginCommand('EXECUTE_CODE', { code: code, timeout: timeout || 15000 }, (timeout || 15000) + 5000)
-        .catch(function(err) { return { success: false, error: err.message || String(err) }; });
+        .catch(function(err) {
+          var emsg = err.message || String(err);
+          var res = { success: false, error: emsg };
+          // UI-side timeout (plugin sandbox may be locked in a sync loop): say so structurally.
+          if (/timed out/i.test(emsg)) { res.timedOut = true; res.stillRunning = 'unknown'; res.source = 'ui'; }
+          return res;
+        });
     };
 
     window.updateVariable = (variableId, modeId, value) => {
@@ -842,9 +867,26 @@
             // v1.9.16: forward post-execute scan + file context (were silently dropped)
             if (msg._postExecuteScan !== undefined) result._postExecuteScan = msg._postExecuteScan;
             if (msg.fileContext !== undefined) result.fileContext = msg.fileContext;
+            // Honest results: forward EVERY underscore-prefixed diagnostic field
+            // (_previousStillRunning, _previousStillRunningTotal, ...) so a new one is not lost again.
+            for (var diagKey in msg) {
+              if (Object.prototype.hasOwnProperty.call(msg, diagKey) && diagKey.charAt(0) === '_' && result[diagKey] === undefined && msg[diagKey] !== undefined) {
+                result[diagKey] = msg[diagKey];
+              }
+            }
             request.resolve(result);
           } else {
-            request.resolve({ success: false, error: msg.error || 'Unknown error' });
+            // Forward every field of the failure message (stack, line, timedOut,
+            // stillRunning, fileContext, ...) except the transport envelope.
+            var failure = { success: false };
+            for (var failKey in msg) {
+              if (Object.prototype.hasOwnProperty.call(msg, failKey) && failKey !== 'type' && failKey !== 'requestId') {
+                failure[failKey] = msg[failKey];
+              }
+            }
+            failure.success = false;
+            failure.error = msg.error || 'Unknown error';
+            request.resolve(failure);
           }
           window.__figmaPendingRequests.delete(msg.requestId);
         }
@@ -890,6 +932,10 @@
             } else {
               updateTokenUI(true, null, expiresAt);
               window.__pendingRestoreToken = msg.token;
+              __fmcpCurrentToken = msg.token;
+              // Bridges that connected before the restore arrived get it now; later ones at welcome
+              __fmcpTokenCleared = false;
+              showTokenSent('saved', broadcastToBridges({ type: 'setToken', token: msg.token }));
               // Restored token — disable input
               if (tokenEl) { tokenEl.disabled = true; tokenEl.style.opacity = '0.5'; }
               var expSel2 = document.getElementById('token-expiry');
@@ -897,6 +943,14 @@
             }
             console.log('[F-MCP] Token restored from clientStorage' + (isExpired ? ' (EXPIRED)' : '') + (expiresAt ? ' expires: ' + new Date(expiresAt).toLocaleDateString() : ''));
           }
+          break;
+
+        case 'TOKEN_CURRENT':
+          onTokenCurrent(msg);
+          break;
+
+        case 'PREFS_LOADED':
+          applyLoadedPrefs(msg.prefs);
           break;
 
         case 'TOKEN_SAVED':
@@ -1052,6 +1106,33 @@
         case 'GET_DOCUMENT_STRUCTURE_RESULT':
           handleResult('GET_DOCUMENT_STRUCTURE', null);
           break;
+        case 'GET_NODE_JSON_RESULT':
+          handleResult('GET_NODE_JSON', null);
+          break;
+        case 'GET_IMAGE_BYTES_RESULT':
+          handleResult('GET_IMAGE_BYTES', null);
+          break;
+        case 'GET_SELECTION_RESULT':
+          handleResult('GET_SELECTION', null);
+          break;
+        case 'GET_ANNOTATIONS_RESULT':
+          handleResult('GET_ANNOTATIONS', null);
+          break;
+        case 'GET_DEV_RESOURCES_RESULT':
+          handleResult('GET_DEV_RESOURCES', null);
+          break;
+        case 'GET_MEASUREMENTS_RESULT':
+          handleResult('GET_MEASUREMENTS', null);
+          break;
+        case 'GET_TEXT_SEGMENTS_RESULT':
+          handleResult('GET_TEXT_SEGMENTS', null);
+          break;
+        case 'GET_PLUGIN_DATA_RESULT':
+          handleResult('GET_PLUGIN_DATA', null);
+          break;
+        case 'GET_REACTIONS_RESULT':
+          handleResult('GET_REACTIONS', null);
+          break;
         case 'GET_NODE_CONTEXT_RESULT':
           handleResult('GET_NODE_CONTEXT', null);
           break;
@@ -1124,6 +1205,84 @@
         return r && r.data !== undefined ? r.data : r;
       });
     };
+    // ============================================================================
+    // READ-EVERYTHING commands (read-only). Same contract for all of them: a failure
+    // resolves { success:false, error, ...extra }; a success resolves { success:true, ...data }.
+    // A UI-side timeout resolves { success:false, error, timedOut:true, source:'ui' }.
+    // ============================================================================
+    function fmcpPick(params, names) {
+      var out = {};
+      params = params || {};
+      for (var i = 0; i < names.length; i++) {
+        if (params[names[i]] !== undefined) out[names[i]] = params[names[i]];
+      }
+      return out;
+    }
+    window.__fmcpReadCommand = (type, payload, timeoutMs) => {
+      return window.sendPluginCommand(type, payload, timeoutMs).then(function(r) {
+        if (r && r.success === false) return r;
+        var out = { success: true };
+        var d = r && r.data !== undefined ? r.data : {};
+        for (var dk in d) {
+          if (Object.prototype.hasOwnProperty.call(d, dk)) out[dk] = d[dk];
+        }
+        return out;
+      }).catch(function(err) {
+        var emsg = err && err.message ? err.message : String(err);
+        var res = { success: false, error: emsg };
+        if (/timed out/i.test(emsg)) { res.timedOut = true; res.source = 'ui'; }
+        return res;
+      });
+    };
+    window.getNodeJson = (params) => window.__fmcpReadCommand('GET_NODE_JSON', fmcpPick(params, ['nodeId', 'geometry']), 120000);
+    function fmcpBytesToBase64(bytes) {
+      var u8 = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
+      // 30720 is a multiple of 3: every chunk encodes on its own without padding, and the full
+      // binary string (plus the base64 string) never has to exist at once.
+      var chunk = 30720;
+      var parts = [];
+      for (var i = 0; i < u8.length; i += chunk) {
+        parts.push(btoa(String.fromCharCode.apply(null, u8.subarray(i, i + chunk))));
+      }
+      return parts.join('');
+    }
+    // The bridge closes a socket (and fails every request on it) above 100 MiB: answer with a structured
+    // refusal instead. Counted in characters (a conservative stand-in for bytes of the ASCII-heavy payloads).
+    var FMCP_WS_MAX_CHARS = 90 * 1024 * 1024;
+    function fmcpEncodeResponse(id, result) {
+      var text = JSON.stringify({ id: id, result: result });
+      if (text.length > FMCP_WS_MAX_CHARS) {
+        return JSON.stringify({ id: id, result: {
+          success: false,
+          error: 'Response is ' + text.length + ' characters, over the bridge transfer limit. Not sent.',
+          tooLarge: true,
+          sizeBytes: text.length,
+          hint: 'Narrow the request: read a smaller node (pass children ids) or use the REST API.'
+        } });
+      }
+      return text;
+    }
+    window.getImageBytes = (params) => {
+      return window.__fmcpReadCommand('GET_IMAGE_BYTES', fmcpPick(params, ['imageHash', 'nodeId', 'paintIndex', 'paintSource', 'maxBytes']), 60000).then(function(r) {
+        if (r && r.success !== false && r.bytes !== undefined) {
+          try {
+            r.base64 = fmcpBytesToBase64(r.bytes);
+            r.encoding = 'base64';
+            delete r.bytes;
+          } catch (encErr) {
+            return { success: false, error: 'base64 encoding failed: ' + (encErr && encErr.message ? encErr.message : String(encErr)), sizeBytes: r.sizeBytes, imageHash: r.imageHash };
+          }
+        }
+        return r;
+      });
+    };
+    window.getFigmaSelection = (params) => window.__fmcpReadCommand('GET_SELECTION', fmcpPick(params, ['maxItems']), 15000);
+    window.getAnnotations = (params) => window.__fmcpReadCommand('GET_ANNOTATIONS', fmcpPick(params, ['nodeId', 'deep', 'maxNodes']), 60000);
+    window.getDevResources = (params) => window.__fmcpReadCommand('GET_DEV_RESOURCES', fmcpPick(params, ['nodeId', 'includeChildren', 'maxItems']), 30000);
+    window.getMeasurements = (params) => window.__fmcpReadCommand('GET_MEASUREMENTS', fmcpPick(params, ['pageId', 'maxItems']), 30000);
+    window.getTextSegments = (params) => window.__fmcpReadCommand('GET_TEXT_SEGMENTS', fmcpPick(params, ['nodeId', 'fields', 'start', 'end', 'maxSegments']), 30000);
+    window.getPluginData = (params) => window.__fmcpReadCommand('GET_PLUGIN_DATA', fmcpPick(params, ['nodeId', 'keys', 'sharedNamespace', 'maxKeys']), 30000);
+    window.getReactions = (params) => window.__fmcpReadCommand('GET_REACTIONS', fmcpPick(params, ['nodeId', 'pageId', 'deep', 'maxNodes', 'includeFlowStartingPoints']), 60000);
     window.getLocalStyles = (verbosity) => {
       return window.sendPluginCommand('GET_LOCAL_STYLES', { verbosity: verbosity || 'summary' }, 15000).then(function(r) { return r.data; });
     };
@@ -1162,29 +1321,32 @@
     var MCP_ADVANCED_OPEN_KEY = 'f-mcp-bridge-advanced-open';
 
     var mcpBridgeWs = null;
-    var mcpBridgeReconnectTimer = null;
-    var mcpReconnectDelay = 1000;
-    var MCP_RECONNECT_MIN = 1000;
-    var MCP_RECONNECT_MAX = 30000;
+    // Port discovery: parallel first sweep, then fixed-interval full sweeps (no backoff storm).
+    var MCP_SWEEP_FAST_MS = 5000;   // no bridge connected: look again every 5 s
+    var MCP_SWEEP_SLOW_MS = 30000;  // at least one connected: look for newcomers every 30 s
+    var MCP_SWEEP_SOON_MS = 1000;   // a connected bridge dropped: one quick extra sweep
+    var MCP_PROBE_TIMEOUT_MS = 1500;
     var mcpConnecting = false;
     var mcpConnectedPort = null;
     var MCP_PORT_MIN = 5454;
     var MCP_PORT_MAX = 5470;
     var DEFAULT_MCP_PORT = 5454;
-    var autoPortProbeActive = false;
     var manualPortLocked = false;
-    var candidatePorts = [];
-    var candidatePortIndex = 0;
+    var pendingPorts = {};          // port -> socket (connecting or open): at most ONE socket per port
+    var mcpSweepTimer = null;
+    var mcpSoonTimer = null;
+    var mcpFirstSweepDone = false;
+    var mcpWrongServer = false;
 
     // Multi-port connection tracking (Adım 2: tanım, henüz kullanılmaz)
-    // ConnectionState: { ws, port, clientName, status, handshakeTimer, keepaliveTimer }
+    // ConnectionState: { ws, port, clientName, bridgeVersion, status, primary }
     var mcpConnections = new Map();
-    var mcpActivePort = null;
 
     /** Port alanı elle değiştirilince manualPortLocked=true olur; bu kilit 5454–5470 taramasını durdurur. */
     function unlockAutoPortScan() {
+      var wasLocked = manualPortLocked;
       manualPortLocked = false;
-      forceDisconnectAndReconnect();
+      if (wasLocked) forceDisconnectAndReconnect();
     }
 
     function setAdvancedPanelOpen(open, opts) {
@@ -1195,9 +1357,9 @@
         panel.classList.toggle('is-open', !!open);
       }
       if (state) {
-        state.textContent = open ? 'manuel kontrol' : 'otomatik bağlantı aktif';
+        state.textContent = open ? 'gelişmiş ayarlar' : 'otomatik bağlantı açık';
       }
-      try { localStorage.setItem(MCP_ADVANCED_OPEN_KEY, open ? '1' : '0'); } catch (e) {}
+      if (!opts.noSave) savePref('advancedOpen', !!open, MCP_ADVANCED_OPEN_KEY, open ? '1' : '0');
       if (open) {
         var mainScroller = document.querySelector('.bridge-row');
         if (mainScroller && typeof mainScroller.scrollTop === 'number') {
@@ -1218,9 +1380,14 @@
       var expiryEl = document.getElementById('token-expiry-info');
       if (statusEl) {
         statusEl.style.display = 'block';
-        statusEl.textContent = hasToken ? 'Token aktif' : 'Token yok';
+        statusEl.textContent = hasToken ? 'Token kayıtlı' : 'Token yok';
         statusEl.style.color = hasToken ? 'rgba(78,205,196,0.8)' : fmcpVar('--fmcp-text-muted');
       }
+      var scopeEl = document.getElementById('token-scope-note');
+      var replaceEl = document.getElementById('replace-token');
+      if (scopeEl) scopeEl.style.display = hasToken ? 'block' : 'none';
+      if (replaceEl) replaceEl.style.display = hasToken ? 'inline-block' : 'none';
+      if (!hasToken) showTokenSent(null, 0);
       // Expiry countdown
       if (expiryEl) {
         if (hasToken && expiresAt && expiresAt > 0) {
@@ -1292,56 +1459,236 @@
     // Track current token expiry for UI updates
     var __tokenExpiresAt = 0;
 
+    // The REST token every bridge connection must hold. Never logged or echoed.
+    // null = no token (cleared or never set).
+    var __fmcpCurrentToken = null;
+
+    // True after the designer cleared the token in THIS plugin session: any bridge that
+    // connects or reconnects later must be told to drop its (process-wide) token too.
+    var __fmcpTokenCleared = false;
+    var __tokenSent = null; // { kind: 'saved'|'cleared', n }
+
+    // Which bridge INSTANCE a socket belongs to: port + bridge version + name + a per-port generation that
+    // advances whenever a socket on that port closed before any welcome (the bridge was gone). The welcome
+    // carries no instance id, so this is the best identity a plugin can build. A token is only ever
+    // cleared on an instance this session previously SENT a token to.
+    var __portGen = {};
+    var __wsIdentity = new Map();   // ws -> identity
+    var __tokenSentTo = {};         // identity -> true while we believe the bridge holds a token from us
+    function bridgeIdentity(port, version, name) {
+      return port + '|' + (version || '') + '|' + name + '|' + (__portGen[port] || 0);
+    }
+    function bumpPortGen(port) { __portGen[port] = (__portGen[port] || 0) + 1; }
+
+    // All open bridge sockets: the primary plus every extra connection (deduplicated).
+    function getOpenBridgeSockets() {
+      var list = [];
+      if (mcpBridgeWs && mcpBridgeWs.readyState === 1) list.push(mcpBridgeWs);
+      mcpConnections.forEach(function(entry) {
+        if (entry && entry.ws && entry.ws.readyState === 1 && list.indexOf(entry.ws) === -1) list.push(entry.ws);
+      });
+      return list;
+    }
+
+    // Send the same message to every open bridge (message shape unchanged for old servers).
+    // Returns how many bridges the message was actually written to.
+    function broadcastToBridges(payload) {
+      var text = JSON.stringify(payload);
+      var socks = getOpenBridgeSockets();
+      var sent = 0;
+      for (var i = 0; i < socks.length; i++) {
+        try {
+          socks[i].send(text);
+          sent++;
+          var bid = __wsIdentity.get(socks[i]);
+          if (bid) {
+            if (payload && payload.type === 'setToken') __tokenSentTo[bid] = true;
+            else if (payload && payload.type === 'clearToken') delete __tokenSentTo[bid];
+          }
+        } catch (e) { /* closed meanwhile */ }
+      }
+      return sent;
+    }
+
+    function showTokenSent(kind, n) {
+      __tokenSent = kind ? { kind: kind, n: n } : null;
+      renderTokenSent();
+    }
+    function renderTokenSent() {
+      var el = document.getElementById('token-sent-info');
+      if (!el) return;
+      if (!__tokenSent) { el.style.display = 'none'; el.textContent = ''; return; }
+      var n = __tokenSent.n;
+      var text;
+      if (__tokenSent.kind === 'saved') {
+        text = n > 0 ? n + ' köprüye gönderildi' : 'Bağlı köprü yok; bağlanınca gönderilecek';
+      } else {
+        text = n > 0 ? 'Silme isteği ' + n + ' köprüye gönderildi' : 'Bağlı köprü yok; bağlanınca silinecek';
+      }
+      el.textContent = text;
+      el.style.display = 'block';
+      requestUiResize();
+    }
+
+    var __tokenWaiters = [];   // { ws, timer }
+
+    // Called on every welcome. NOTHING is sent before figma.clientStorage was re-read: another plugin
+    // window may have cleared or replaced the token meanwhile, and our memory must never overwrite
+    // a newer token (or wipe a server-side one). If storage is unreachable, memory is used after 1.5 s.
+    function syncTokenToBridge(ws, port, ident) {
+      if (!ws || ws.readyState !== 1) return;
+      if (ident) __wsIdentity.set(ws, ident);
+      var waiter = { ws: ws, timer: null };
+      __tokenWaiters.push(waiter);
+      waiter.timer = setTimeout(function() { flushTokenWaiter(waiter); }, 1500);
+      try { parent.postMessage({ pluginMessage: { type: 'GET_TOKEN' } }, '*'); } catch (e) { flushTokenWaiter(waiter); }
+    }
+
+    function flushTokenWaiter(waiter) {
+      var at = __tokenWaiters.indexOf(waiter);
+      if (at === -1) return;
+      __tokenWaiters.splice(at, 1);
+      if (waiter.timer) { clearTimeout(waiter.timer); waiter.timer = null; }
+      sendTokenState(waiter.ws);
+    }
+
+    function flushTokenWaiters() {
+      var waiting = __tokenWaiters.slice();
+      for (var i = 0; i < waiting.length; i++) flushTokenWaiter(waiting[i]);
+    }
+
+    // Authoritative stored token (answer to GET_TOKEN): adopt what another window did.
+    function onTokenCurrent(msg) {
+      var stored = msg && msg.token ? msg.token : null;
+      if (stored && msg.expiresAt > 0 && msg.expiresAt < Date.now()) stored = null; // expired: not a token to adopt
+      if (!stored && __fmcpCurrentToken && !__replacingToken) {
+        // cleared in another window
+        __fmcpCurrentToken = null;
+        __fmcpTokenCleared = true;
+        window.__pendingRestoreToken = null;
+        __tokenExpiresAt = 0;
+        var tokEl = document.getElementById('figma-token');
+        if (tokEl) tokEl.value = '';
+        setTokenFieldsLocked(false);
+        updateTokenUI(false, null, 0);
+      } else if (stored && stored !== __fmcpCurrentToken && !__replacingToken) {
+        // replaced in another window
+        __fmcpCurrentToken = stored;
+        __fmcpTokenCleared = false;
+        __tokenExpiresAt = msg.expiresAt || 0;
+        updateTokenUI(true, null, __tokenExpiresAt);
+      }
+      flushTokenWaiters();
+    }
+
+    function sendTokenState(ws) {
+      if (!ws || ws.readyState !== 1) return;
+      var tok = getEffectiveToken();
+      var bid = __wsIdentity.get(ws);
+      try {
+        if (tok) {
+          ws.send(JSON.stringify({ type: 'setToken', token: tok }));
+          if (bid) __tokenSentTo[bid] = true;
+          if (__tokenSent && __tokenSent.kind === 'saved') { __tokenSent.n++; renderTokenSent(); }
+        } else if (__fmcpTokenCleared && bid && __tokenSentTo[bid] === true) {
+          // Only a bridge instance this session gave a token to is told to drop it; one seen for the
+          // first time (maybe holding another window's new token, or an env token) is left alone.
+          ws.send(JSON.stringify({ type: 'clearToken' }));
+          delete __tokenSentTo[bid];
+          if (__tokenSent && __tokenSent.kind === 'cleared') { __tokenSent.n++; renderTokenSent(); }
+        }
+      } catch (e) { /* closed meanwhile */ }
+    }
+
+    // Token a freshly connected bridge should get: current > restored-pending. A half-typed value in the
+    // input (not saved with "change") is never sent anywhere.
+    function getEffectiveToken() {
+      if (__fmcpCurrentToken) return __fmcpCurrentToken;
+      if (window.__pendingRestoreToken) return window.__pendingRestoreToken;
+      return null;
+    }
+
     function getSelectedExpiryDays() {
       var sel = document.getElementById('token-expiry');
       return sel ? parseInt(sel.value, 10) || 90 : 90;
     }
 
+    var __replacingToken = false;
+
+    function setTokenFieldsLocked(locked) {
+      var el = document.getElementById('figma-token');
+      var expSel = document.getElementById('token-expiry');
+      if (el) { el.disabled = locked; el.style.opacity = locked ? '0.5' : '1'; }
+      if (expSel) { expSel.disabled = locked; expSel.style.opacity = locked ? '0.5' : '1'; }
+    }
+
+    function setReplaceMode(on) {
+      __replacingToken = !!on;
+      var btn = document.getElementById('replace-token');
+      if (btn) btn.textContent = on ? 'Vazgeç' : 'Değiştir';
+    }
+
     function initTokenInput() {
       var el = document.getElementById('figma-token');
       var clearBtn = document.getElementById('clear-token');
+      var replaceBtn = document.getElementById('replace-token');
       if (el) {
         el.addEventListener('change', function() {
           var token = (el.value || '').trim();
           if (token) {
             var days = getSelectedExpiryDays();
             var expiresAt = Date.now() + days * 24 * 60 * 60 * 1000;
-            __tokenExpiresAt = expiresAt;
+            __tokenExpiresAt = expiresAt; // days-left now belongs to the NEW token
             // Yeni token girildi — eski restore-pending token'ı geçersiz kıl,
             // yoksa reconnect'te welcome handler eskisini yenisinin üstüne yazar.
             window.__pendingRestoreToken = null;
             // Save to Figma clientStorage (persists across plugin close/reopen)
             parent.postMessage({ pluginMessage: { type: 'SAVE_TOKEN', token: token, expiresAt: expiresAt } }, '*');
-            // Send to bridge
-            if (mcpBridgeWs && mcpBridgeWs.readyState === 1) {
-              mcpBridgeWs.send(JSON.stringify({ type: 'setToken', token: token }));
-            }
+            // Send to EVERY open bridge (primary + extras); later connections get it at welcome
+            __fmcpCurrentToken = token;
+            __fmcpTokenCleared = false;
+            var sent = broadcastToBridges({ type: 'setToken', token: token });
+            setReplaceMode(false);
             updateTokenUI(true, null, expiresAt);
-            // Token girildi — input ve süre seçici disabled
-            el.disabled = true;
-            el.style.opacity = '0.5';
-            var expSel = document.getElementById('token-expiry');
-            if (expSel) { expSel.disabled = true; expSel.style.opacity = '0.5'; }
-          } else {
+            showTokenSent('saved', sent);
+            setTokenFieldsLocked(true);
+          } else if (!__replacingToken) {
             updateTokenUI(false, null, 0);
           }
+          // Replace mode + empty field: the old token stays stored and valid.
+        });
+      }
+      if (replaceBtn) {
+        replaceBtn.addEventListener('click', function() {
+          if (!__replacingToken) {
+            // Unlock WITHOUT deleting: the old token stays valid until a new one is saved.
+            setReplaceMode(true);
+            if (el) { el.value = ''; if (el.focus) el.focus(); }
+            setTokenFieldsLocked(false);
+          } else {
+            setReplaceMode(false);
+            if (el) el.value = __fmcpCurrentToken || '';
+            setTokenFieldsLocked(true);
+          }
+          requestUiResize();
         });
       }
       if (clearBtn) {
         clearBtn.addEventListener('click', function() {
-          if (el) { el.value = ''; el.disabled = false; el.style.opacity = '1'; }
-          var expSel = document.getElementById('token-expiry');
-          if (expSel) { expSel.disabled = false; expSel.style.opacity = '1'; }
+          if (el) { el.value = ''; }
+          setTokenFieldsLocked(false);
+          setReplaceMode(false);
           __tokenExpiresAt = 0;
           // Silinen token reconnect'te geri gelmesin
           window.__pendingRestoreToken = null;
           // Delete from Figma clientStorage
           parent.postMessage({ pluginMessage: { type: 'DELETE_TOKEN' } }, '*');
-          // Clear from bridge
-          if (mcpBridgeWs && mcpBridgeWs.readyState === 1) {
-            mcpBridgeWs.send(JSON.stringify({ type: 'clearToken' }));
-          }
+          // Clear on EVERY open bridge; bridges that connect later get clearToken at welcome
+          __fmcpCurrentToken = null;
+          __fmcpTokenCleared = true;
+          var sent = broadcastToBridges({ type: 'clearToken' });
           updateTokenUI(false, null, 0);
+          showTokenSent('cleared', sent);
         });
       }
     }
@@ -1350,7 +1697,7 @@
       var toggle = document.getElementById('advanced-toggle');
       var initial = false;
       try { initial = localStorage.getItem(MCP_ADVANCED_OPEN_KEY) === '1'; } catch (e) {}
-      setAdvancedPanelOpen(initial, { skipUnlock: true });
+      setAdvancedPanelOpen(initial, { skipUnlock: true, noSave: true });
       if (toggle) {
         toggle.addEventListener('click', function() {
           var panel = document.getElementById('advanced-panel');
@@ -1404,21 +1751,156 @@
       return out;
     }
 
+    // Everything a bridge tells us is untrusted: the port must be an integer in the bridge range
+    // (else the port we dialled), names are strings of bounded length. Rendered only through escapeHtml.
+    function isBridgePort(n) {
+      return typeof n === 'number' && n === Math.floor(n) && n >= MCP_PORT_MIN && n <= MCP_PORT_MAX;
+    }
+    function welcomePort(msg, dialled) {
+      return msg && isBridgePort(msg.port) ? msg.port : dialled;
+    }
+    function welcomeName(msg) {
+      return msg && typeof msg.clientName === 'string' && msg.clientName ? msg.clientName.slice(0, 60) : 'MCP';
+    }
+
+    // ---- Same file open in two plugin windows: the bridge keeps only the newest and closes the other,
+    // so two windows would reconnect at each other forever. A welcomed connection that dies within
+    // MCP_STABLE_MS counts as short-lived; that port then waits 1,2,4..30 s (jittered) before the next try.
+    var MCP_STABLE_MS = 10000;
+    var MCP_BACKOFF_BASE_MS = 1000;
+    var MCP_BACKOFF_MAX_MS = 30000;
+    var MCP_SHARED_NOTE = 'Bu dosya başka bir pencerede de açık';
+    var __shortLived = {};     // port -> consecutive short-lived connections
+    var __backoff = {};        // port -> true while the sweep must skip it
+    var __stableTimers = {};   // port -> timer that fires once a connection proved stable
+    var __retryTimers = {};
+    var __sharedPorts = {};    // port -> true when we think another window holds our file
+
+    function noteWelcomed(port) {
+      if (__stableTimers[port]) clearTimeout(__stableTimers[port]);
+      __stableTimers[port] = setTimeout(function() {
+        __stableTimers[port] = null;
+        __shortLived[port] = 0;
+        if (__sharedPorts[port]) { delete __sharedPorts[port]; renderConnections(); }
+      }, MCP_STABLE_MS);
+    }
+
+    // A welcomed connection closed. Returns true when it died young and a backed-off retry was scheduled.
+    function noteDropped(port) {
+      if (!__stableTimers[port]) return false;
+      clearTimeout(__stableTimers[port]);
+      __stableTimers[port] = null;
+      var n = (__shortLived[port] || 0) + 1;
+      __shortLived[port] = n;
+      if (n >= 2) __sharedPorts[port] = true;
+      var delay = Math.min(MCP_BACKOFF_MAX_MS, MCP_BACKOFF_BASE_MS * Math.pow(2, n - 1));
+      delay = Math.round(delay * (0.8 + Math.random() * 0.4));
+      __backoff[port] = true;
+      if (__retryTimers[port]) clearTimeout(__retryTimers[port]);
+      __retryTimers[port] = setTimeout(function() {
+        __retryTimers[port] = null;
+        delete __backoff[port];
+        sweepPorts();
+      }, delay);
+      return true;
+    }
+
+    function resetBackoff() {
+      var k;
+      for (k in __stableTimers) { if (__stableTimers[k]) clearTimeout(__stableTimers[k]); }
+      for (k in __retryTimers) { if (__retryTimers[k]) clearTimeout(__retryTimers[k]); }
+      __stableTimers = {}; __retryTimers = {}; __backoff = {}; __shortLived = {}; __sharedPorts = {};
+    }
+
+    // ---- Preferences (figma.clientStorage via code.js; localStorage kept as best-effort fallback) ----
+    function savePref(key, value, lsKey, lsValue) {
+      if (lsKey) { try { localStorage.setItem(lsKey, lsValue); } catch (e) {} }
+      try { parent.postMessage({ pluginMessage: { type: 'SAVE_PREF', key: key, value: value } }, '*'); } catch (e) {}
+    }
+
+    function applyLoadedPrefs(prefs) {
+      if (!prefs || typeof prefs !== 'object') return;
+      if (prefs.advancedOpen === true) setAdvancedPanelOpen(true, { skipUnlock: true, noSave: true });
+      if (typeof prefs.port === 'number' && prefs.port >= MCP_PORT_MIN && prefs.port <= MCP_PORT_MAX) {
+        DEFAULT_MCP_PORT = prefs.port; // only changes which port is tried first
+      }
+      if (typeof prefs.host === 'string' && prefs.host && prefs.host !== getMcpBridgeHost()) {
+        var hostEl = document.getElementById('mcp-host');
+        if (hostEl) { hostEl.value = prefs.host; forceDisconnectAndReconnect(); }
+      }
+    }
+
+    // ---- Port discovery ----
+    function portHasSocket(p) {
+      return !!pendingPorts[p] || mcpConnections.has(p) || __backoff[p] === true;
+    }
+
+    function sweepPortList() {
+      return manualPortLocked ? [getMcpBridgePort()] : listCandidatePorts();
+    }
+
+    function readyConnectionCount() {
+      var n = 0;
+      mcpConnections.forEach(function(c) { if (c && c.ws && c.ws.readyState === 1) n++; });
+      return n;
+    }
+
+    function scheduleSweep() {
+      if (mcpSweepTimer) clearTimeout(mcpSweepTimer);
+      mcpSweepTimer = setTimeout(function() { mcpSweepTimer = null; sweepPorts(); },
+        readyConnectionCount() > 0 ? MCP_SWEEP_SLOW_MS : MCP_SWEEP_FAST_MS);
+    }
+
+    // One quick extra sweep after a connected bridge dropped (coalesced; never repeats on its own).
+    function sweepSoon() {
+      if (mcpSoonTimer) return;
+      mcpSoonTimer = setTimeout(function() { mcpSoonTimer = null; sweepPorts(); }, MCP_SWEEP_SOON_MS);
+    }
+
+    // Try every port that has no socket yet, all in parallel. The first free socket slot
+    // becomes the "primary"; every other port gets an extra connection.
+    function sweepPorts() {
+      var host = getMcpBridgeHost();
+      var ports = sweepPortList();
+      for (var i = 0; i < ports.length; i++) {
+        var p = ports[i];
+        if (portHasSocket(p)) continue;
+        var primaryFree = !mcpConnecting && !(mcpBridgeWs && (mcpBridgeWs.readyState === 0 || mcpBridgeWs.readyState === 1));
+        if (primaryFree) connectMcpBridge(p); else connectToExtraPort(p, host);
+      }
+      scheduleSweep();
+    }
+
+    // A socket finished (closed). The first sweep is "done" once nothing is pending any more.
+    function onSocketSettled() {
+      if (!mcpFirstSweepDone && Object.keys(pendingPorts).length === 0) mcpFirstSweepDone = true;
+      renderConnections();
+    }
+
     function forceDisconnectAndReconnect() {
-      if (mcpBridgeReconnectTimer) { clearTimeout(mcpBridgeReconnectTimer); mcpBridgeReconnectTimer = null; }
-      mcpReconnectDelay = MCP_RECONNECT_MIN;
-      candidatePorts = listCandidatePorts();
-      candidatePortIndex = 0;
+      if (mcpSweepTimer) { clearTimeout(mcpSweepTimer); mcpSweepTimer = null; }
+      if (mcpSoonTimer) { clearTimeout(mcpSoonTimer); mcpSoonTimer = null; }
+      var socks = [];
+      if (mcpBridgeWs) socks.push(mcpBridgeWs);
+      mcpConnections.forEach(function(c) { if (c && c.ws && socks.indexOf(c.ws) === -1) socks.push(c.ws); });
+      for (var pp in pendingPorts) { if (pendingPorts[pp] && socks.indexOf(pendingPorts[pp]) === -1) socks.push(pendingPorts[pp]); }
+      mcpBridgeWs = null;
+      mcpConnectedPort = null;
       mcpConnecting = false;
-      if (mcpBridgeWs) {
-        var old = mcpBridgeWs;
-        mcpBridgeWs = null;
-        old.onclose = null;
-        old.onerror = null;
-        old.onmessage = null;
+      mcpConnections.clear();
+      pendingPorts = {};
+      stopKeepAlive();
+      if (mcpHandshakeTimer) { clearTimeout(mcpHandshakeTimer); mcpHandshakeTimer = null; }
+      for (var i = 0; i < socks.length; i++) {
+        var old = socks[i];
+        old.onclose = null; old.onerror = null; old.onmessage = null;
         try { old.close(); } catch (_) {}
       }
-      connectMcpBridge();
+      mcpFirstSweepDone = false;
+      mcpWrongServer = false;
+      resetBackoff();
+      renderConnections();
+      sweepPorts();
     }
 
     function initMcpHostInput() {
@@ -1433,7 +1915,7 @@
       if (el) {
         el.addEventListener('change', function() {
           var host = getMcpBridgeHost();
-          try { localStorage.setItem(MCP_BRIDGE_HOST_KEY, host); } catch (e) {}
+          savePref('host', host, MCP_BRIDGE_HOST_KEY, host);
           forceDisconnectAndReconnect();
         });
       }
@@ -1454,10 +1936,8 @@
       if (el) {
         el.addEventListener('change', function() {
           var port = getMcpBridgePort();
-          try { localStorage.setItem(MCP_BRIDGE_PORT_KEY, String(port)); } catch (e) {}
+          savePref('port', port, MCP_BRIDGE_PORT_KEY, String(port));
           manualPortLocked = true;
-          candidatePorts = [port];
-          candidatePortIndex = 0;
           forceDisconnectAndReconnect();
         });
       }
@@ -1466,22 +1946,6 @@
     var mcpHandshakeTimer = null;
     var mcpHandshakeDone = false;
     var mcpKeepAliveTimer = null;
-
-    function scheduleReconnect() {
-      if (mcpBridgeReconnectTimer) clearTimeout(mcpBridgeReconnectTimer);
-      // Backoff tavana ulaştıysa bağlantı bir süredir kurulamıyor demektir —
-      // welcome sonrası tek porta daraltılan listeyi tam tarama listesine
-      // genişlet ki sunucu farklı bir portta yeniden açıldıysa bulunabilsin.
-      if (!manualPortLocked && mcpReconnectDelay >= MCP_RECONNECT_MAX) {
-        candidatePorts = listCandidatePorts();
-        candidatePortIndex = 0;
-      }
-      mcpBridgeReconnectTimer = setTimeout(function() {
-        mcpBridgeReconnectTimer = null;
-        connectMcpBridge();
-      }, mcpReconnectDelay);
-      mcpReconnectDelay = Math.min(mcpReconnectDelay * 2, MCP_RECONNECT_MAX);
-    }
 
     function startKeepAlive(ws) {
       if (mcpKeepAliveTimer) { clearInterval(mcpKeepAliveTimer); mcpKeepAliveTimer = null; }
@@ -1499,27 +1963,33 @@
       if (mcpKeepAliveTimer) { clearInterval(mcpKeepAliveTimer); mcpKeepAliveTimer = null; }
     }
 
-    function connectMcpBridge() {
+    function connectMcpBridge(forcedPort) {
       if (mcpConnecting) return;
       if (mcpBridgeWs && (mcpBridgeWs.readyState === 0 || mcpBridgeWs.readyState === 1)) return;
-      mcpConnecting = true;
       var host = getMcpBridgeHost();
-      if (!candidatePorts || !candidatePorts.length) {
-        candidatePorts = listCandidatePorts();
-        candidatePortIndex = 0;
+      var port = forcedPort;
+      if (typeof port !== 'number') {
+        var plist = sweepPortList();
+        for (var pi = 0; pi < plist.length; pi++) { if (!portHasSocket(plist[pi])) { port = plist[pi]; break; } }
+        if (typeof port !== 'number') return;
+      } else if (portHasSocket(port)) {
+        return;
       }
-      var port = candidatePorts[Math.min(candidatePortIndex, candidatePorts.length - 1)];
+      mcpConnecting = true;
       var url = 'ws://' + host + ':' + port;
+      var welcomedHere = false;
       mcpHandshakeDone = false;
-      autoPortProbeActive = !manualPortLocked && candidatePorts.length > 1;
       try {
         mcpBridgeWs = new WebSocket(url);
         var currentWs = mcpBridgeWs;
+        pendingPorts[port] = currentWs;
+        setTimeout(function() {
+          if (currentWs.readyState === 0) { try { currentWs.close(); } catch (_) {} }
+        }, MCP_PROBE_TIMEOUT_MS);
         mcpBridgeWs.onopen = function() {
           mcpConnecting = false;
-          mcpReconnectDelay = MCP_RECONNECT_MIN;
           console.log('[F-MCP ATezer Bridge] WebSocket opened to ' + url + ', waiting for handshake...');
-          updateStatus('connecting...', false, false);
+          renderConnections();
           currentWs.send(JSON.stringify({
             type: 'ready',
             fileKey: window.__figmaFileKey || null,
@@ -1531,7 +2001,8 @@
           mcpHandshakeTimer = setTimeout(function() {
             if (!mcpHandshakeDone && mcpBridgeWs === currentWs) {
               console.warn('[F-MCP ATezer Bridge] No welcome from server — wrong server or outdated bridge');
-              updateStatus('wrong server', false, true);
+              mcpWrongServer = true;
+              renderConnections();
             }
           }, 5000);
         };
@@ -1541,65 +2012,41 @@
             if (msg.type === 'welcome') {
               mcpHandshakeDone = true;
               if (mcpHandshakeTimer) { clearTimeout(mcpHandshakeTimer); mcpHandshakeTimer = null; }
-              mcpConnectedPort = msg.port || port;
-              try { localStorage.setItem(MCP_BRIDGE_PORT_KEY, String(mcpConnectedPort)); } catch (e) {}
+              mcpWrongServer = false;
+              welcomedHere = true;
+              mcpConnectedPort = welcomePort(msg, port);
+              savePref('port', mcpConnectedPort, MCP_BRIDGE_PORT_KEY, String(mcpConnectedPort));
               var portEl = document.getElementById('mcp-port');
-              if (portEl && mcpConnectedPort >= MCP_PORT_MIN && mcpConnectedPort <= MCP_PORT_MAX) {
+              if (portEl && isBridgePort(mcpConnectedPort)) {
                 portEl.value = String(mcpConnectedPort);
               }
-              if (!manualPortLocked) {
-                candidatePorts = [mcpConnectedPort];
-                candidatePortIndex = 0;
-              }
-              console.log('[F-MCP ATezer Bridge] Handshake OK — bridge v' + (msg.bridgeVersion || '?') + ' on port ' + mcpConnectedPort + ' (' + (msg.clientName || 'MCP') + ')');
-              updateStatus('Ready', true, false);
-              // Resend restored token to bridge after handshake
-              if (window.__pendingRestoreToken && currentWs && currentWs.readyState === 1) {
-                currentWs.send(JSON.stringify({ type: 'setToken', token: window.__pendingRestoreToken }));
-                console.log('[F-MCP] Sent restored token to bridge');
-              }
-              // Also check input field (user may have entered token before connection)
-              var tokenInput = document.getElementById('figma-token');
-              if (!window.__pendingRestoreToken && tokenInput && tokenInput.value && currentWs && currentWs.readyState === 1) {
-                currentWs.send(JSON.stringify({ type: 'setToken', token: tokenInput.value.trim() }));
-              }
-              // Adım 3: Bağlantıyı connections Map'e kaydet (gözlemci, hiçbir fonksiyon okumaz)
+              var bVer = normalizeBridgeVersion(msg.bridgeVersion);
+              var bName = welcomeName(msg);
+              console.log('[F-MCP ATezer Bridge] Handshake OK — bridge v' + (bVer || '?') + ' on port ' + mcpConnectedPort + ' (' + bName + ')');
+              // One socket per port: an older socket that claims the same port is replaced.
+              var prevEntry = mcpConnections.get(mcpConnectedPort);
+              if (prevEntry && prevEntry.ws && prevEntry.ws !== currentWs) { try { prevEntry.ws.close(); } catch (_) {} }
               mcpConnections.set(mcpConnectedPort, {
                 ws: currentWs,
                 port: mcpConnectedPort,
-                clientName: msg.clientName || 'MCP',
-                status: 'ready'
+                clientName: bName,
+                bridgeVersion: bVer,
+                status: 'ready',
+                primary: true
               });
-              mcpActivePort = mcpConnectedPort;
-              if (typeof updatePortLabel === 'function') updatePortLabel();
-              // v1.9.1+: Server'dan gelen aktif bridge listesi varsa, SADECE listed'a bagla
-              // (blind scan elenir → DevTools console'da 0 error). Aksi halde fallback scan.
+              noteWelcomed(mcpConnectedPort);
+              // Give this bridge the right token state (after re-reading storage; see syncTokenToBridge)
+              syncTokenToBridge(currentWs, mcpConnectedPort, bridgeIdentity(mcpConnectedPort, bVer, bName));
+              renderConnections();
+              // v1.9.1+: Server'dan gelen bridge listesi: hemen bağlan (tarama zaten
+              // geri kalan portları periyodik olarak yoklar).
               if (msg.activeBridges && Array.isArray(msg.activeBridges)) {
                 var _host = getMcpBridgeHost();
                 for (var _i = 0; _i < msg.activeBridges.length; _i++) {
                   var _p = msg.activeBridges[_i];
-                  if (typeof _p === 'number' && _p !== mcpConnectedPort && !mcpConnections.has(_p)) {
+                  if (isBridgePort(_p) && _p !== mcpConnectedPort && !portHasSocket(_p)) {
                     connectToExtraPort(_p, _host);
                   }
-                }
-                // scanOtherPorts ve periyodik timer CAGRILMAZ — server bize dogru listeyi verdi.
-                // Yeni sibling baglanirsa server 'activeBridgesUpdate' push mesajiyla bildirir (30s icinde).
-              } else {
-                // FALLBACK (v1.9.0 server veya uyumsuz): eski scan davranisi korunur.
-                // v1.9.6: Flood azaltma — interval 60s, maksimum 5 tarama sonrası dur.
-                setTimeout(function() { if (typeof scanOtherPorts === 'function') scanOtherPorts(); }, 500);
-                if (!extraPortScanTimer) {
-                  var scanCount = 0;
-                  var MAX_SCANS = 5;
-                  extraPortScanTimer = setInterval(function() {
-                    scanCount++;
-                    if (scanCount > MAX_SCANS) {
-                      clearInterval(extraPortScanTimer);
-                      extraPortScanTimer = null;
-                      return;
-                    }
-                    if (typeof scanOtherPorts === 'function') scanOtherPorts();
-                  }, 60000);
                 }
               }
               return;
@@ -1609,7 +2056,7 @@
               var _upHost = getMcpBridgeHost();
               for (var _ui = 0; _ui < msg.activeBridges.length; _ui++) {
                 var _up = msg.activeBridges[_ui];
-                if (typeof _up === 'number' && _up !== mcpConnectedPort && !mcpConnections.has(_up)) {
+                if (isBridgePort(_up) && _up !== mcpConnectedPort && !portHasSocket(_up)) {
                   connectToExtraPort(_up, _upHost);
                 }
               }
@@ -1771,6 +2218,33 @@
               if (method === 'getConsoleLogs') {
                 return window.getConsoleLogs(params.limit);
               }
+              if (method === 'getNodeJson') {
+                return window.getNodeJson(params);
+              }
+              if (method === 'getImageBytes') {
+                return window.getImageBytes(params);
+              }
+              if (method === 'getSelection') {
+                return window.getFigmaSelection(params);
+              }
+              if (method === 'getAnnotations') {
+                return window.getAnnotations(params);
+              }
+              if (method === 'getDevResources') {
+                return window.getDevResources(params);
+              }
+              if (method === 'getMeasurements') {
+                return window.getMeasurements(params);
+              }
+              if (method === 'getTextSegments') {
+                return window.getTextSegments(params);
+              }
+              if (method === 'getPluginData') {
+                return window.getPluginData(params);
+              }
+              if (method === 'getReactions') {
+                return window.getReactions(params);
+              }
               if (method === 'clearConsole') {
                 return window.clearConsole();
               }
@@ -1795,7 +2269,7 @@
                 return;
               }
               try {
-                wsRef.send(JSON.stringify({ id: id, result: result }));
+                wsRef.send(fmcpEncodeResponse(id, result));
               } catch (serErr) {
                 console.error('[F-MCP] Serialization failed for ' + id + ':', serErr);
                 try {
@@ -1822,52 +2296,50 @@
           }
         };
         mcpBridgeWs.onclose = function() {
+          __wsIdentity.delete(currentWs); // a closed socket never needs its identity again (the Map must not grow)
           // Stale-socket guard İLK sırada olmalı: eski socket'in geç gelen
           // onclose'u yeni bağlantının keepalive'ını ve map kaydını silmemeli.
-          if (mcpBridgeWs !== currentWs) return;
+          if (mcpBridgeWs !== currentWs) {
+            // stale socket: only release its port slot
+            for (var sp in pendingPorts) { if (pendingPorts[sp] === currentWs) delete pendingPorts[sp]; }
+            return;
+          }
+          if (!welcomedHere) bumpPortGen(port); // closed before any welcome: whatever answers here next is a new instance
           stopKeepAlive();
-          // Adım 3: Bağlantıyı Map'ten sil
-          if (mcpConnectedPort) mcpConnections.delete(mcpConnectedPort);
-          if (typeof updatePortLabel === 'function') updatePortLabel();
+          for (var cp in pendingPorts) { if (pendingPorts[cp] === currentWs) delete pendingPorts[cp]; }
+          var primaryWasReady = mcpConnectedPort !== null;
+          var closedPort = mcpConnectedPort;
+          if (mcpConnectedPort !== null) {
+            var ent = mcpConnections.get(mcpConnectedPort);
+            if (ent && ent.ws === currentWs) mcpConnections.delete(mcpConnectedPort);
+          }
           mcpBridgeWs = null;
           mcpConnecting = false;
           mcpConnectedPort = null;
+          mcpWrongServer = false;
           if (mcpHandshakeTimer) { clearTimeout(mcpHandshakeTimer); mcpHandshakeTimer = null; }
-          if (autoPortProbeActive && candidatePortIndex < candidatePorts.length - 1) {
-            candidatePortIndex += 1;
-            updateStatus('auto-connect :' + candidatePorts[candidatePortIndex], false, false);
-          } else {
-            updateStatus('no server', false, true);
-          }
-          scheduleReconnect();
+          onSocketSettled();
+          if (primaryWasReady && !noteDropped(closedPort)) sweepSoon();
+          else if (primaryWasReady) renderConnections();
         };
         mcpBridgeWs.onerror = function() {
           mcpConnecting = false;
         };
       } catch (e) {
         mcpConnecting = false;
-        updateStatus('no server', false, true);
-        scheduleReconnect();
+        for (var ep in pendingPorts) { if (pendingPorts[ep] === undefined) delete pendingPorts[ep]; }
+        onSocketSettled();
       }
     }
 
     // ---- Adım 4: Ek portlara bağlantı (mevcut connectMcpBridge DEĞİŞMEZ) ----
 
-    var extraPortScanTimer = null;
-
     /**
-     * Ek porta bağlan — connectMcpBridge'in basitleştirilmiş kopyası.
-     * Kendi ws/closure/timer'ına sahip. Mevcut mcpBridgeWs'e DOKUNMAZ.
-     * Başarısız olursa sessizce kapanır (retry yok).
+     * Ek porta bağlan. Kendi ws/closure/timer'ına sahip. Başarısız olursa sessizce kapanır
+     * (yeniden deneme tarama döngüsünde yapılır).
      */
     function connectToExtraPort(port, host) {
-      if (mcpConnections.has(port)) return; // zaten bağlı
-      if (port === mcpConnectedPort) return; // ana bağlantı bunu yönetiyor
-      // Ana bağlantı kopukken (mcpConnectedPort=null) ana hedef porta extra
-      // bağlantı açma — reconnect aynı porta gelince çifte ws oluşuyordu.
-      var mainTarget = (candidatePorts && candidatePorts.length)
-        ? candidatePorts[Math.min(candidatePortIndex, candidatePorts.length - 1)] : null;
-      if (mcpConnectedPort === null && port === mainTarget) return;
+      if (portHasSocket(port)) return; // port başına en çok bir soket
       var url = 'ws://' + (host || getMcpBridgeHost()) + ':' + port;
       var handshakeOk = false;
       var handshakeTimer = null;
@@ -1875,6 +2347,7 @@
       var registeredPort = null; // welcome'da map'e yazılan gerçek anahtar (msg.port || port)
       try {
         var ws = new WebSocket(url);
+        pendingPorts[port] = ws;
 
         ws.onopen = function() {
           ws.send(JSON.stringify({
@@ -1895,20 +2368,28 @@
             if (msg.type === 'welcome') {
               handshakeOk = true;
               if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
-              var connPort = msg.port || port;
+              var connPort = welcomePort(msg, port);
+              var extraName = welcomeName(msg);
+              var extraVer = normalizeBridgeVersion(msg.bridgeVersion);
+              var heldBy = mcpConnections.get(connPort);
+              if (heldBy && heldBy.ws !== ws && heldBy.ws && heldBy.ws.readyState === 1) {
+                // That port already has a live socket: never keep two.
+                try { ws.close(); } catch (e) {}
+                return;
+              }
               registeredPort = connPort;
               mcpConnections.set(connPort, {
                 ws: ws,
                 port: connPort,
-                clientName: msg.clientName || 'MCP',
-                status: 'ready'
+                clientName: extraName,
+                bridgeVersion: extraVer,
+                status: 'ready',
+                primary: false
               });
-              if (typeof updatePortLabel === 'function') updatePortLabel();
-              // Token gönder (per-connection)
-              var tokenInput = document.getElementById('figma-token');
-              if (tokenInput && tokenInput.value && ws.readyState === 1) {
-                ws.send(JSON.stringify({ type: 'setToken', token: tokenInput.value.trim() }));
-              }
+              noteWelcomed(connPort);
+              // Token state (per-connection, after re-reading storage; see syncTokenToBridge)
+              syncTokenToBridge(ws, connPort, bridgeIdentity(connPort, extraVer, extraName));
+              renderConnections();
               // Keepalive başlat (tekrar welcome gelirse önceki interval'i temizle;
               // ws açık değilse interval kendini durdurur — orphan interval kalmaz)
               if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
@@ -1920,7 +2401,7 @@
                   keepaliveTimer = null;
                 }
               }, 5000);
-              console.log('[F-MCP] Extra port connected: ' + connPort + ' (' + (msg.clientName || 'MCP') + ')');
+              console.log('[F-MCP] Extra port connected: ' + connPort + ' (' + extraName + ')');
               return;
             }
 
@@ -1931,7 +2412,11 @@
               return;
             }
 
-            if (msg.type === 'tokenStatus') return; // UI güncelleme sadece ana bağlantıda
+            if (msg.type === 'tokenStatus') {
+              // Token UI is driven by the primary; extras only when there is no ready primary.
+              if (!(mcpBridgeWs && mcpBridgeWs.readyState === 1)) updateTokenUI(msg.hasToken, msg.rateLimit || null, __tokenExpiresAt);
+              return;
+            }
 
             // Request handler — wsRef olarak BU bağlantının ws'ini kullan
             if (!msg.id || !msg.method) return;
@@ -1965,6 +2450,15 @@
               if (method === 'getNodeContext') return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
               if (method === 'getLocalStyles') return window.getLocalStyles(params.verbosity);
               if (method === 'getConsoleLogs') return window.getConsoleLogs(params.limit);
+              if (method === 'getNodeJson') return window.getNodeJson(params);
+              if (method === 'getImageBytes') return window.getImageBytes(params);
+              if (method === 'getSelection') return window.getFigmaSelection(params);
+              if (method === 'getAnnotations') return window.getAnnotations(params);
+              if (method === 'getDevResources') return window.getDevResources(params);
+              if (method === 'getMeasurements') return window.getMeasurements(params);
+              if (method === 'getTextSegments') return window.getTextSegments(params);
+              if (method === 'getPluginData') return window.getPluginData(params);
+              if (method === 'getReactions') return window.getReactions(params);
               if (method === 'clearConsole') return window.clearConsole();
               if (method === 'batchCreateVariables') return window.batchCreateVariables(params.items);
               if (method === 'batchUpdateVariables') return window.batchUpdateVariables(params.items);
@@ -1997,7 +2491,7 @@
                 return;
               }
               try {
-                wsRef.send(JSON.stringify({ id: id, result: result }));
+                wsRef.send(fmcpEncodeResponse(id, result));
               } catch (serErr) {
                 console.error('[F-MCP] Serialization failed for ' + id + ':', serErr);
                 try {
@@ -2025,6 +2519,7 @@
         };
 
         ws.onclose = function() {
+          __wsIdentity.delete(ws);
           if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
           if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
           // Map'e welcome'daki gerçek anahtarla yazıldı (msg.port farklı olabilir)
@@ -2032,8 +2527,13 @@
           // hâlâ BU ws'e ait olan kaydı sil, başkasının kaydını silme.
           var delKey = (registeredPort !== null ? registeredPort : port);
           var entry = mcpConnections.get(delKey);
-          if (entry && entry.ws === ws) mcpConnections.delete(delKey);
-          if (typeof updatePortLabel === 'function') updatePortLabel();
+          var wasReady = !!(entry && entry.ws === ws);
+          if (wasReady) mcpConnections.delete(delKey);
+          if (!handshakeOk) bumpPortGen(port); // closed before any welcome: a later answer is a new instance
+          if (pendingPorts[port] === ws) delete pendingPorts[port];
+          onSocketSettled();
+          if (wasReady && !noteDropped(delKey)) sweepSoon();
+          else if (wasReady) renderConnections();
           console.log('[F-MCP] Extra port disconnected: ' + delKey);
         };
 
@@ -2041,107 +2541,133 @@
           // Sessiz — ek port bulunamadı, normal durum
         };
 
-        // 1.5s içinde bağlanamazsa kapat
+        // Kısa zaman aşımı: bağlanamazsa kapat
         setTimeout(function() {
           if (ws.readyState === 0) { try { ws.close(); } catch(e) {} }
-        }, 1500);
+        }, MCP_PROBE_TIMEOUT_MS);
       } catch (e) {
         // Bağlantı hatası — sessiz
       }
     }
 
-    /**
-     * Diğer portları tara — ana bağlantı başarılı olduktan sonra çağrılır.
-     * Mevcut bağlantı dışındaki portlara connectToExtraPort ile bağlanır.
-     */
-    function scanOtherPorts() {
-      var host = getMcpBridgeHost();
-      for (var p = MCP_PORT_MIN; p <= MCP_PORT_MAX; p++) {
-        if (p !== mcpConnectedPort && !mcpConnections.has(p)) {
-          connectToExtraPort(p, host);
-        }
-      }
-      // Port label güncelle (tarama sonrası)
-      setTimeout(updatePortLabel, 2000);
+    // ---- Bridge versions and connection list ----
+    function parseSemver(v) {
+      if (typeof v !== 'string') return null;
+      var m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
+      return m ? [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)] : null;
     }
 
-    /**
-     * Bağlı portlar arasında geçiş — ◀▶ butonları ile.
-     * mcpBridgeWs aktif porta çevrilir (mevcut fonksiyonlar uyumlu kalır).
-     */
-    function switchActivePort(direction) {
-      var ports = [];
-      mcpConnections.forEach(function(conn, port) {
-        if (conn.status === 'ready' && conn.ws && conn.ws.readyState === 1) {
-          ports.push({ port: port, clientName: conn.clientName });
-        }
-      });
-      if (ports.length <= 1) return;
-      ports.sort(function(a, b) { return a.port - b.port; });
-      var currentIdx = -1;
-      for (var i = 0; i < ports.length; i++) {
-        if (ports[i].port === mcpActivePort) { currentIdx = i; break; }
-      }
-      var nextIdx = (currentIdx + direction + ports.length) % ports.length;
-      mcpActivePort = ports[nextIdx].port;
-      // v1.9.1+ FIX: mcpBridgeWs ve mcpConnectedPort DEGISTIRILMEZ.
-      // Her connection kendi closure ws'inde zaten paralel calisir (main: line 1682 wsRef=mcpBridgeWs,
-      // extra: line 1866 wsRef=ws). Onceki kod mcpBridgeWs'i degistirerek main handler'in response
-      // routing'ini bozuyordu (switch sonrasi main'den gelen istekler yanlis porta cevap veriyordu).
-      // Simdi switch sadece UI "aktif port" gostergesi (port label + buton vurgulamasi) icin kullanilir.
-      updatePortLabel();
-      updateStatus('Ready', true, false);
+    // -1 / 0 / 1, or null when either side is not a version.
+    function compareSemver(a, b) {
+      var x = parseSemver(a), y = parseSemver(b);
+      if (!x || !y) return null;
+      for (var i = 0; i < 3; i++) { if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1; }
+      return 0;
     }
 
-    /**
-     * Port label güncelle — bağlı port sayısı ve aktif port bilgisi.
-     */
-    function updatePortLabel() {
-      var label = document.getElementById('port-label');
-      if (!label) return;
-      var ports = [];
-      mcpConnections.forEach(function(conn, port) {
-        if (conn.status === 'ready' && conn.ws && conn.ws.readyState === 1) {
-          ports.push({ port: port, clientName: conn.clientName });
+    // bridgeVersion is optional (old servers omit it): anything unusable becomes null.
+    function normalizeBridgeVersion(v) {
+      if (typeof v !== 'string') return null;
+      var m = /^v?(\d{1,6}\.\d{1,6}\.\d{1,6}(?:[-+][0-9A-Za-z.-]{1,16})?)$/.exec(v.trim());
+      return m ? m[1] : null;
+    }
+
+    // 'unknown' | 'old' (bridge older than plugin) | 'plugin-old' | 'ok'
+    // | 'patch-old' / 'patch-new' (same MAJOR.MINOR, only the patch differs: neutral, never a warning)
+    function classifyBridgeVersion(v) {
+      if (!v) return 'unknown';
+      var a = parseSemver(v), b = parseSemver(FMCP_PLUGIN_VERSION);
+      if (!a || !b) return 'unknown';
+      if (a[0] !== b[0] || a[1] !== b[1]) return (a[0] < b[0] || (a[0] === b[0] && a[1] < b[1])) ? 'old' : 'plugin-old';
+      if (a[2] === b[2]) return 'ok';
+      return a[2] < b[2] ? 'patch-old' : 'patch-new';
+    }
+
+    function escapeHtml(s) {
+      return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function summarizeConnections() {
+      var rows = [];
+      mcpConnections.forEach(function(c, port) {
+        if (c && c.ws && c.ws.readyState === 1) {
+          rows.push({ port: port, clientName: c.clientName, version: c.bridgeVersion || null, kind: classifyBridgeVersion(c.bridgeVersion) });
         }
       });
-      if (ports.length === 0) {
-        label.textContent = '—';
-        label.style.color = fmcpVar('--fmcp-text-dim');
-      } else if (ports.length === 1) {
-        label.textContent = ports[0].port + ' (' + ports[0].clientName + ')';
-        label.style.color = 'rgba(78,205,196,0.8)';
-      } else {
-        var active = ports.find(function(p) { return p.port === mcpActivePort; });
-        var name = active ? active.clientName : ports[0].clientName;
-        label.textContent = (mcpActivePort || ports[0].port) + ' (' + name + ')';
-        label.style.color = 'rgba(78,205,196,0.8)';
-      }
-      // Bağlı portlar listesini info panelinde güncelle
-      var portsList = document.getElementById('connections-panel-list');
-      if (portsList) {
-        if (ports.length === 0) {
-          portsList.innerHTML = '<div>—</div>';
+      rows.sort(function(a, b) { return a.port - b.port; });
+      var stale = 0, pluginOld = 0;
+      rows.forEach(function(r) {
+        if (r.kind === 'old' || r.kind === 'unknown') stale++;
+        else if (r.kind === 'plugin-old') pluginOld++;
+      });
+      return { rows: rows, ready: rows.length, stale: stale, pluginOld: pluginOld };
+    }
+
+    function connectionNote(r) {
+      if (r.kind === 'old') return 'Bu porttaki AI oturumu eski sürüm (v' + r.version + '). O oturumu yeniden başlatın.';
+      if (r.kind === 'plugin-old') return 'Eklenti eski (v' + FMCP_PLUGIN_VERSION + '), köprü v' + r.version + '. Eklentiyi kapatıp açın.';
+      if (r.kind === 'unknown') return 'Bu portun sürümü bilinmiyor (çok eski). O AI oturumunu yeniden başlatın.';
+      if (r.kind === 'patch-old') return 'Köprü yama sürümü daha eski (v' + r.version + '); işlevsel fark beklenmez.';
+      if (r.kind === 'patch-new') return 'Köprü yama sürümü daha yeni (v' + r.version + '); işlevsel fark beklenmez.';
+      return '';
+    }
+
+    function statusTextFor(s) {
+      var text = 'Ready';
+      if (s.ready > 1 || s.stale > 0 || s.pluginOld > 0) text += ' · ' + s.ready + ' bağlantı';
+      if (s.stale > 0) text += ' · ' + s.stale + ' eski';
+      if (s.pluginOld > 0) text += ' · eklenti eski';
+      return text;
+    }
+
+    // Status comes from the real connection set, not from the last event.
+    function refreshStatus(s) {
+      s = s || summarizeConnections();
+      if (s.ready > 0) { updateStatus(statusTextFor(s), true, false, s.stale > 0 || s.pluginOld > 0); return; }
+      if (Object.keys(__sharedPorts).length > 0) { updateStatus('other window open', false, false); return; }
+      if (mcpWrongServer) { updateStatus('wrong server', false, true); return; }
+      if (!mcpFirstSweepDone) { updateStatus('connecting...', false, false); return; }
+      updateStatus('no server', false, true);
+    }
+
+    var __connPanelUserOpen = false;
+    function toggleConnectionsPanel() {
+      __connPanelUserOpen = !__connPanelUserOpen;
+      renderConnections();
+    }
+
+    function renderConnections() {
+      var s = summarizeConnections();
+      var sharedNote = Object.keys(__sharedPorts).length > 0;
+      var list = document.getElementById('connections-panel-list');
+      if (list) {
+        var sharedLine = sharedNote ? '<div class="conn-info">' + escapeHtml(MCP_SHARED_NOTE) + '</div>' : '';
+        if (!s.rows.length) {
+          list.innerHTML = sharedLine || '<div>—</div>';
         } else {
-          // clientName sunucudan gelir — innerHTML'e basılmadan önce escape edilir
-          var escapeHtml = function(s) {
-            return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-          };
-          portsList.innerHTML = ports.map(function(p) {
-            var isActive = p.port === mcpActivePort;
-            return '<div>' + (isActive ? '● ' : '○ ') + p.port + ' (' + escapeHtml(p.clientName) + ')' + (isActive ? ' ← aktif' : '') + '</div>';
-          }).join('');
+          list.innerHTML = s.rows.map(function(r) {
+            var ver = r.version ? 'v' + r.version : 'sürüm bilinmiyor';
+            var note = connectionNote(r);
+            var noteClass = (r.kind === 'patch-old' || r.kind === 'patch-new') ? 'conn-info' : 'conn-note';
+            return '<div class="conn-row"><div class="conn-main">' + escapeHtml(String(r.port)) + ' · ' + escapeHtml(r.clientName) + ' · ' + escapeHtml(ver) + ' · hazır</div>' +
+              (note ? '<div class="' + noteClass + '">' + escapeHtml(note) + '</div>' : '') + '</div>';
+          }).join('') + sharedLine;
         }
       }
+      var panel = document.getElementById('connections-panel');
+      if (panel) {
+        var attention = s.stale > 0 || s.pluginOld > 0 || s.rows.length > 1;
+        panel.style.display = ((s.rows.length > 0 && (__connPanelUserOpen || attention)) || sharedNote) ? 'block' : 'none';
+      }
+      refreshStatus(s);
       requestUiResize();
     }
+    // Kept under the old name for existing call sites / tests.
+    function updatePortLabel() { renderConnections(); }
 
     if (typeof document !== 'undefined' && document.addEventListener) {
       document.addEventListener('visibilitychange', function() {
-        if (!document.hidden && (!mcpBridgeWs || mcpBridgeWs.readyState > 1)) {
-          mcpReconnectDelay = MCP_RECONNECT_MIN;
-          connectMcpBridge();
-        }
+        if (!document.hidden && readyConnectionCount() === 0) sweepPorts();
       });
     }
 
@@ -2156,8 +2682,8 @@
           DEFAULT_MCP_PORT = rememberedPort;
         }
       } catch (e) {}
-      candidatePorts = listCandidatePorts();
-      connectMcpBridge();
+      try { parent.postMessage({ pluginMessage: { type: 'LOAD_PREFS' } }, '*'); } catch (e) {}
+      sweepPorts();
       requestUiResize();
     }
   </script>

@@ -12,6 +12,43 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimine uygu
 
 Bu changelog'a ekleme öncesi sürümlerin tam ayrıntıları için `git log` kullanılabilir.
 
+## [1.10.2] — 2026-12-03 — Tasarımcı güvenilirliği, tam veri erişimi, güncel Figma API uyumu
+
+### Fixed
+
+- **`figma_execute` sonuçları artık sessizce kırpılmıyor.** `id`, `type` ve `name` alanı taşıyan her düz nesne Figma düğümü sanılıp üç alana indiriliyordu. Serileştirici gerçek düğümü metotlarından tanıyor; `Map`, `Set`, `Date`, `Error`, `figma.mixed`, bayt dizileri ve döngüsel referanslar kayıpsız ya da sayılı bir işaretle dönüyor. Tek bir öğenin hatası bütün sonucu düşürmüyor.
+- **Sürüm uyarısı doğru tarafı gösteriyor.** Eski olan sunucu olsa bile "eklentiyi yeniden kur" deniyordu. `figma_get_status` ve `figma_plugin_diagnostics` artık hangi tarafın eski olduğunu, komşu portlardaki köprüleri ve sürümlerini (`bridges`, `versionReport`, `actions`) bildiriyor. Hiçbir köprü kapatılmıyor.
+- **Token yalnız birincil köprüye gidiyordu.** Panelde girilen ya da silinen REST token'ı artık bağlı bütün köprülere ulaşıyor; silinen token başka köprülerde yaşamıyor.
+- **Önbellek dosyalar arasında karışmıyor.** Anahtar, isteğin yönlendirildiği dosyayı içeriyor; bağlı istemciler değişince temizleniyor.
+- **`figma_create_frame` / `figma_create_text` / `figma_create_rectangle` hataları yutmuyor.** Parent bulunamazsa hiçbir şey oluşturulmadan hata dönüyor; token bağlama hatasında `partial` ve `bindingErrors` geliyor. Metin oluşturma fontu düğümden önce yüklüyor.
+- **`INSTANTIATE_COMPONENT`, `SET_INSTANCE_PROPERTIES`, `CREATE_VARIABLE`:** atlanan özellikler, variant geri düşüşü ve bulunamayan parent raporlanıyor; yarım kalan instance ve değişken geri alınıyor.
+- **dynamic-page altında hata veren çağrılar.** `figma_import_style` stil uygularken `set*StyleIdAsync`, `figma_enumerate_library_components` `loadAllPagesAsync` kullanıyor. Skill örneklerindeki eski API kullanımları düzeltildi.
+- **Tasarım eşleşme kontrolü** doğru modu seçiyor ve değişken takma adlarını çözüyor.
+- **`figma_set_scroll_behavior`** Figma'da bulunmayan bir özelliğe dayanıyordu; düğüm tipini doğrulayıp açık hata veriyor.
+- **Zaman aşımı.** Zaman aşımına uğrayan kodun hâlâ çalışıyor olabileceği (`timedOut`, `stillRunning`, `mayStillBeRunning`) bildiriliyor; çalışma hatası artık TIMEOUT diye sınıflanmıyor. Ağa bağlı Figma çağrıları kendi süre sınırını alıyor (`networkStalled`).
+- **Port taraması** 5460–5470 aralığına ulaşmıyordu; artık 17 portun tamamı taranıyor.
+- **`code-warnings`:** geçerli kodda çıkan yanlış uyarılar kaldırıldı; dynamic-page altında hata veren eski API'ler için kurallar eklendi.
+
+### Added
+
+- **Tam veriye erişim sözleşmesi.** Kırpılan her yanıt `_page` alanında sayılarla ve devam bilgisiyle bunu söylüyor; budanan çocukların kimlikleri korunuyor. Büyük veri döndüren araçlara `output: "file"` (eksiksiz JSON `~/.fmcp/data` altına, 0600) ve `maxKB` eklendi. Liste araçlarında `offset` / `limit`, önbellekli okumalarda `_cache` ve `fresh`.
+- **Dokuz okuma aracı:** `figma_get_node_json` (token'sız, REST eşdeğeri tam düğüm verisi), `figma_get_image_bytes`, `figma_get_selection`, `figma_get_annotations`, `figma_get_dev_resources`, `figma_get_measurements`, `figma_get_text_segments`, `figma_get_plugin_data`, `figma_get_reactions`. Eklenti sürümü eskiyse açık bir `PLUGIN_OUTDATED` hatası dönüyor.
+- **Eklenti paneli.** Her köprü sürümüyle ayrı satırda; eski köprü ya da eski eklenti düz dille belirtiliyor. Token alanında "Değiştir" ve kaç köprüye gönderildiği bilgisi var.
+- **`figma_get_rest_token_status`:** `tokenFingerprint` ve `setBy` (token'ın kendisi hiçbir yerde dönmüyor).
+- **Figma enum'ları** güncel tip tanımlarıyla eşitlendi (GRID düzeni, `SPACE_*`, yeni değişken türleri, prototip tetikleyici ve eylemleri). Değişken, stil ve metin okumaları alan düşürmüyor; bilinmeyen düğüm ve efekt türleri olduğu gibi geçiyor.
+- **Testler:** eklenti kodu için sahte `figma` nesnesiyle çalışan birim test düzeneği; skill kod örneklerini tarayan test.
+
+### Changed
+
+- Panelde ◀▶ "aktif port" seçimi kaldırıldı; yalnız etiket değiştiriyor, yönlendirme yapmıyordu.
+- "Token aktif" yazısı "Token kayıtlı" oldu; panel token'ın yetkilerini bilemez.
+- CI, `dist/` ve gömülü skill denetiminde izlenmeyen dosyaları da yakalıyor.
+
+### Notes
+
+- Eklenti değişiklikleri birim testleriyle doğrulandı; Figma'da elle duman testi yayından önce yapılmalıdır.
+- Kullanmak için: `git pull`, `npm run build`, ardından Figma'da eklentiyi yeniden yükleyin.
+
 ## [1.10.1] — 2026-10-08 — Repo düzeni, CI kontrolleri, bağımlılık güvenliği
 
 ### Fixed

@@ -7,7 +7,7 @@
  * DO NOT EDIT MANUALLY. Run `npm run generate:embedded-skills` to regenerate.
  * This file is regenerated on prepublishOnly hook before npm publish.
  *
- * Total estimated tokens: 14187
+ * Total estimated tokens: 14252
  */
 export const EMBEDDED_SKILLS_SUMMARY = `<!-- fmcp-intent-router (3157 tokens) -->
 ---
@@ -538,7 +538,7 @@ Teslim öncesi kontrol: validate ≥80, ham shape yok, tüm değerler token'a ba
 
 ---
 
-<!-- figma-canvas-ops (2592 tokens) -->
+<!-- figma-canvas-ops (2656 tokens) -->
 ---
 name: figma-canvas-ops
 description: F-MCP Bridge ile Figma tuvalinde güvenli yazma/düzenleme için zorunlu önkoşul kılavuzu. figma_execute çağrısı öncesi bu skill yüklenmelidir.
@@ -622,7 +622,7 @@ active-ds.md \`❌\` ise: "Hangi DS? (Ana-DS / Material / HIG / Kendi / Hiçbiri
 
 4. **\`console.log()\` dönmez** — \`return\` kullan.
 
-5. **Küçük adımlarla çalış.** Timeout: varsayılan 15000ms, max 30000ms.
+5. **Küçük adımlarla çalış.** Timeout: \`timeout\` verilmezse okuma kodu için 15000ms, belgeyi değiştiren ya da kütüphaneden import eden kod için 30000ms. Verilen değer 3000–30000ms aralığına sıkıştırılır ve sıkıştırma \`_metrics.timeoutRequested\` ile bildirilir. Zaman aşımı kodu iptal etmez; tekrar çalıştırmadan önce sonucu oku.
 
    ### 5a. CHUNKING MANDATE (v2.0)
 
@@ -1070,5 +1070,5 @@ Kayıtlı kütüphaneleri görmek için \`.claude/libraries/\` dizinini kontrol 
 - Yeni DS kural kategorisi eklendiğinde bu skill güncellenmelidir.
 - Yeni platform desteği (Flutter, React Native vb.) eklendiğinde platform seçimi kuralları genişletilmelidir.
 - Kullanıcı geri bildirimine göre otomatik yanıt kuralları güncellenmelidir.`;
-export const EMBEDDED_SKILLS_TOKEN_ESTIMATE = 14187;
+export const EMBEDDED_SKILLS_TOKEN_ESTIMATE = 14252;
 //# sourceMappingURL=embedded-skills.js.map

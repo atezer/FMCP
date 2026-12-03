@@ -27,6 +27,11 @@ const DEFAULT_TRUNCATE_OPTIONS = {
     maxObjectDepth: 3,
     maxKB: 200,
 };
+/** Max pruned-child ids kept per parent node / in the whole tree. */
+export const CHILD_IDS_PER_NODE_CAP = 200;
+export const CHILD_IDS_TOTAL_CAP = 2000;
+/** Size budget of all kept pruned-child ids (JSON bytes): min(this, maxKB / 2). Long instance ids (I1:2;3:4;...) made the count caps alone overshoot maxKB. */
+export const CHILD_IDS_MAX_BYTES = 28 * 1024;
 /** Estimate token count from data (≈1 token per 4 chars of JSON). */
 export function estimateTokens(data) {
     const json = typeof data === "string" ? data : JSON.stringify(data);
@@ -251,34 +256,118 @@ export function truncateRestResponse(endpoint, data, maxKB = 200) {
         maxObjectDepth: 3,
     });
 }
+function newPruneStats(maxKB = Number.POSITIVE_INFINITY) {
+    return {
+        dropped: new Map(),
+        childrenPruned: 0,
+        idsKept: 0,
+        idsOmitted: 0,
+        idBytes: 0,
+        idByteBudget: Math.min(CHILD_IDS_MAX_BYTES, (maxKB * 1024) / 2),
+        prunedChildIds: [],
+    };
+}
+function dropField(node, key, stats) {
+    if (!(key in node))
+        return;
+    delete node[key];
+    if (stats)
+        stats.dropped.set(key, (stats.dropped.get(key) ?? 0) + 1);
+}
+function countNodes(node) {
+    if (!node || typeof node !== "object")
+        return 0;
+    let n = 1;
+    if (Array.isArray(node.children))
+        for (const c of node.children)
+            n += countNodes(c);
+    return n;
+}
 /**
  * Recursively prune a plugin node payload in-place, reducing detail at the
  * given stage. Higher stages drop more fields:
- *   stage 1: cap children arrays at 5 with _childrenTruncated marker
+ *   stage 1: cap children arrays at 5; the pruned children's ids stay behind in
+ *            _childrenTruncated: {count, ids, idsOmitted?} (+ the legacy numeric
+ *            _childrenTruncatedCount)
  *   stage 2: drop effects, boundVariables
  *   stage 3: drop fills, strokes, absoluteBoundingBox
  *   stage 4: keep only id, name, type, children, childCount
  */
-function pruneNodeTree(node, stage) {
+function pruneNodeTree(node, stage, stats) {
     if (!node || typeof node !== "object")
         return;
-    if (Array.isArray(node.children)) {
-        for (const c of node.children)
-            pruneNodeTree(c, stage);
-        if (stage >= 1 && node.children.length > 5) {
-            const removed = node.children.length - 5;
+    // Children are capped top-down (shallowest first) so the id budget is spent on the
+    // subtrees nearest the root, and markers only exist on nodes that stay in the response.
+    if (stage >= 1)
+        capChildrenTopDown(node, stats);
+    dropFieldsForStage(node, stage, stats);
+}
+/** Breadth-first: cap every children array at 5, recording the pruned children's ids. */
+function capChildrenTopDown(root, stats) {
+    const queue = [root];
+    for (let i = 0; i < queue.length; i++) {
+        const node = queue[i];
+        if (!node || typeof node !== "object" || !Array.isArray(node.children))
+            continue;
+        const rec = node;
+        if (node.children.length > 5) {
+            const removedNodes = node.children.slice(5);
+            const removed = removedNodes.length;
             node.children = node.children.slice(0, 5);
-            node._childrenTruncated = removed;
+            const allIds = removedNodes
+                .map((c) => (c && typeof c === "object" ? c.id : undefined))
+                .filter((id) => typeof id === "string");
+            const room = stats
+                ? Math.max(0, CHILD_IDS_TOTAL_CAP - stats.idsKept)
+                : CHILD_IDS_PER_NODE_CAP;
+            let ids = allIds.slice(0, Math.min(CHILD_IDS_PER_NODE_CAP, room));
+            if (stats) {
+                // byte budget: keep ids (in order) while the total stays within it
+                let bytes = stats.idBytes;
+                let keep = 0;
+                for (const id of ids) {
+                    bytes += id.length + 3; // quotes + comma
+                    if (bytes > stats.idByteBudget)
+                        break;
+                    keep++;
+                }
+                ids = ids.slice(0, keep);
+                stats.idBytes += ids.reduce((a, id) => a + id.length + 3, 0);
+            }
+            const marker = { count: removed, ids };
+            if (ids.length < removed)
+                marker.idsOmitted = removed - ids.length;
+            rec._childrenTruncated = marker;
+            rec._childrenTruncatedCount = removed;
+            if (stats) {
+                stats.childrenPruned += removed;
+                stats.idsKept += ids.length;
+                stats.idsOmitted += removed - ids.length;
+                for (const id of ids) {
+                    if (stats.prunedChildIds.length < 25)
+                        stats.prunedChildIds.push(id);
+                }
+            }
         }
+        for (const c of node.children)
+            queue.push(c);
     }
+}
+function dropFieldsForStage(node, stage, stats) {
+    if (!node || typeof node !== "object")
+        return;
+    const rec = node;
+    if (Array.isArray(node.children))
+        for (const c of node.children)
+            dropFieldsForStage(c, stage, stats);
     if (stage >= 2) {
-        delete node.effects;
-        delete node.boundVariables;
+        dropField(rec, "effects", stats);
+        dropField(rec, "boundVariables", stats);
     }
     if (stage >= 3) {
-        delete node.fills;
-        delete node.strokes;
-        delete node.absoluteBoundingBox;
+        dropField(rec, "fills", stats);
+        dropField(rec, "strokes", stats);
+        dropField(rec, "absoluteBoundingBox", stats);
     }
     if (stage >= 4) {
         const keep = new Set([
@@ -288,12 +377,34 @@ function pruneNodeTree(node, stage) {
             "children",
             "childCount",
             "_childrenTruncated",
+            "_childrenTruncatedCount",
         ]);
         for (const k of Object.keys(node)) {
             if (!keep.has(k))
-                delete node[k];
+                dropField(rec, k, stats);
         }
     }
+}
+/**
+ * Bytes taken by the `_childrenTruncated` markers (the id bookkeeping added in v1.10.2).
+ * Stage decisions ignore them so a payload never loses fields that origin/main kept
+ * because of the new bookkeeping.
+ */
+function markerBytes(roots) {
+    let bytes = 0;
+    const walk = (n) => {
+        if (!n || typeof n !== "object")
+            return;
+        const m = n._childrenTruncated;
+        if (m !== undefined)
+            bytes += JSON.stringify(m).length + '"_childrenTruncated":,'.length;
+        if (Array.isArray(n.children))
+            for (const c of n.children)
+                walk(c);
+    };
+    for (const r of roots)
+        walk(r);
+    return bytes;
 }
 /**
  * Truncate a plugin tool response so it fits within Claude chat's context
@@ -350,11 +461,33 @@ export function truncatePluginResponse(data, toolName, opts) {
         candidates.push(clone);
     }
     // Try progressive node-tree stages
+    const stats = newPruneStats(maxKB);
+    let totalNodes = 0;
+    for (const root of candidates)
+        totalNodes += countNodes(root);
+    const buildInfo = (stage, generic) => {
+        let returnedNodes = 0;
+        for (const root of candidates)
+            returnedNodes += countNodes(root);
+        return {
+            stage,
+            droppedFields: [...stats.dropped.keys()],
+            nodesPruned: stats.childrenPruned,
+            totalNodes: candidates.length > 0 ? totalNodes : undefined,
+            returnedNodes: candidates.length > 0 ? returnedNodes : undefined,
+            prunedChildIds: stats.prunedChildIds,
+            childIdsOmitted: stats.idsOmitted,
+            genericItemsRemoved: generic,
+        };
+    };
     for (let stage = 1; candidates.length > 0 && stage <= 4; stage++) {
         for (const root of candidates)
-            pruneNodeTree(root, stage);
+            pruneNodeTree(root, stage, stats);
         const sizeKB = calculateSizeKB(clone);
-        if (sizeKB <= maxKB) {
+        // the id markers are bookkeeping on top of what origin/main returned: judge the stage
+        // without them (the response may exceed maxKB by at most the id budget)
+        const markerKB = markerBytes(candidates) / 1024;
+        if (sizeKB - markerKB <= maxKB) {
             cloneObj._responseGuard = {
                 originalSizeKB: Math.round(originalSizeKB * 10) / 10,
                 truncatedSizeKB: Math.round(sizeKB * 10) / 10,
@@ -367,6 +500,7 @@ export function truncatePluginResponse(data, toolName, opts) {
                 truncatedSizeKB: sizeKB,
                 wasTruncated: true,
                 itemsRemoved: 0,
+                guardInfo: buildInfo(`prune-${stage}`),
             };
         }
     }
@@ -383,7 +517,11 @@ export function truncatePluginResponse(data, toolName, opts) {
             tool: toolName,
         };
     }
-    return { ...generic, originalSizeKB };
+    return {
+        ...generic,
+        originalSizeKB,
+        guardInfo: buildInfo("generic", generic.itemsRemoved),
+    };
 }
 /** True for objects that look like a Figma node (have a string `type`). */
 function isNodeLike(v) {
@@ -408,27 +546,83 @@ function fitGeneric(data, maxKB) {
     }
     return last;
 }
+function buildPageMarker(result, maxKB) {
+    const info = result.guardInfo;
+    const page = {
+        truncated: true,
+        stage: info?.stage ?? "generic",
+        originalSizeKB: Math.round(result.originalSizeKB * 10) / 10,
+        returnedKB: Math.round(result.truncatedSizeKB * 10) / 10,
+    };
+    if (info) {
+        if (info.totalNodes !== undefined)
+            page.total = info.totalNodes;
+        if (info.returnedNodes !== undefined)
+            page.returned = info.returnedNodes;
+        page.droppedFields = info.droppedFields;
+        page.nodesPruned = info.nodesPruned;
+        if (info.childIdsOmitted > 0)
+            page.childIdsOmitted = info.childIdsOmitted;
+        if (info.genericItemsRemoved !== undefined)
+            page.itemsRemoved = info.genericItemsRemoved;
+    }
+    const next = {
+        output: "file",
+        maxKB: PLUGIN_SIZE_THRESHOLDS.MAX_KB,
+    };
+    if (info && info.prunedChildIds.length > 0) {
+        // a real follow-up call: figma_get_design_context takes a single nodeId
+        next.followUp = {
+            tool: "figma_get_design_context",
+            params: { nodeId: info.prunedChildIds[0], depth: 1 },
+            moreNodeIds: info.prunedChildIds.slice(1),
+        };
+    }
+    page.next = next;
+    const dropped = info && info.droppedFields.length > 0;
+    page.message =
+        `Yanıt ${maxKB} KB sınırı nedeniyle kırpıldı (${page.stage})` +
+            (dropped
+                ? `; düşen alanlar: ${info.droppedFields.join(", ")}`
+                : "") +
+            ". Eksiksiz veri için output:'file' (tam JSON dosyaya yazılır) ya da maxKB (en çok 250) verin; " +
+            "kırpılan çocuklar _childrenTruncated.ids ile nodeId'ye göre ayrıca istenebilir.";
+    return page;
+}
 /**
  * Guard a plugin payload for a tool response. Always leaves a truncation marker
  * when data was cut (full _responseGuard when debug, compact one otherwise) so
  * the caller never mistakes a truncated payload for the complete one.
+ *
+ * Additive `_page` marker (v1.10.2) carries the structured details: stage,
+ * droppedFields, counts and how to get the rest. `_truncated` / `_responseGuard`
+ * keep their previous shape for old consumers.
  */
-export function guardPluginPayload(data, toolName, debug = false) {
-    const result = truncatePluginResponse(data, toolName);
+export function guardPluginPayload(data, toolName, debug = false, opts) {
+    const maxKB = Math.min(opts?.maxKB ?? PLUGIN_SIZE_THRESHOLDS.WARNING_KB, PLUGIN_SIZE_THRESHOLDS.MAX_KB);
+    const result = truncatePluginResponse(data, toolName, { maxKB });
     const payload = result.data;
-    if (!result.wasTruncated ||
-        debug ||
-        !payload ||
-        typeof payload !== "object" ||
-        Array.isArray(payload)) {
+    if (!result.wasTruncated || !payload || typeof payload !== "object") {
         return payload;
     }
-    const obj = { ...payload };
-    delete obj._responseGuard;
-    obj._truncated = {
+    const page = buildPageMarker(result, maxKB);
+    const truncatedMarker = {
         originalSizeKB: Math.round(result.originalSizeKB),
-        hint: "Yanıt boyut sınırı (80 KB) nedeniyle kırpıldı. Daha dar kapsam (nodeId, depth, verbosity=summary) ile tekrar iste.",
+        hint: `Yanıt boyut sınırı (${maxKB} KB) nedeniyle kırpıldı. Daha dar kapsam (nodeId, depth, verbosity=summary) ile tekrar iste.`,
     };
+    if (Array.isArray(payload)) {
+        if (!opts?.wrapArray)
+            return payload;
+        return { items: payload, _truncated: truncatedMarker, _page: page };
+    }
+    const obj = { ...payload };
+    if (debug) {
+        obj._page = page;
+        return obj;
+    }
+    delete obj._responseGuard;
+    obj._truncated = truncatedMarker;
+    obj._page = page;
     return obj;
 }
 //# sourceMappingURL=response-guard.js.map

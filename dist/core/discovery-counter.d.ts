@@ -8,6 +8,8 @@
  * - WARN: 8 keşif call — response'a _warnings eklenir
  * - BLOCK: 12 keşif call — response'a _DISCOVERY_BUDGET_EXCEEDED_BLOCKING flag
  * - Reset: ilk mutation call (figma_execute non-read-only, validate, scan) veya yeni server process
+ * - TTL (v1.10.2): son çağrıdan bu yana 10 dk geçtiyse sayaç sıfırlanır — salt okuma
+ *   (denetim/analiz) oturumu süreç ömrü boyunca BLOCKING'de kalmasın.
  *
  * Discovery tool classification:
  * - figma_get_* (file_data, design_context, metadata, styles, variables, library_variables, screenshot)
@@ -33,10 +35,15 @@ export type DiscoveryBudgetResult = {
     _DISCOVERY_BUDGET_EXCEEDED_BLOCKING?: boolean;
 };
 export declare class DiscoveryCounter {
+    private readonly ttlMs;
+    private readonly now;
     private count;
+    private lastCallAt;
     private readonly WARN_THRESHOLD;
     private readonly BLOCK_THRESHOLD;
-    constructor(warnThreshold?: number, blockThreshold?: number);
+    constructor(warnThreshold?: number, blockThreshold?: number, ttlMs?: number, now?: () => number);
+    /** Reset the counter when the last call is older than the TTL. */
+    private expireIfIdle;
     /**
      * Record a tool call. Returns budget metadata to inject into response.
      * @param toolName - MCP tool name (e.g. "figma_get_file_data")

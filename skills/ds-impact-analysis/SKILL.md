@@ -158,22 +158,20 @@ const pages = figma.root.children;
 for (const page of pages.slice(0, 20)) {
   await figma.setCurrentPageAsync(page);
 
-  const pageInstances = page.findAll(n => {
-    if (n.type !== "INSTANCE") return false;
-    const mc = n.mainComponent;
-    return mc && (mc.key === targetComponentKey ||
-      (mc.parent?.type === "COMPONENT_SET" && mc.parent.key === targetComponentKey));
-  });
-
-  pageInstances.forEach(n => {
-    instances.push({
-      pageId: page.id,
-      pageName: page.name,
-      nodeId: n.id,
-      nodeName: n.name,
-      variantName: n.mainComponent?.name
-    });
-  });
+  // mainComponent okuması dynamic-page'de throw eder: async çöz (findAll callback'i sync kalır).
+  for (const n of page.findAllWithCriteria({ types: ["INSTANCE"] })) {
+    const mc = await n.getMainComponentAsync();
+    if (mc && (mc.key === targetComponentKey ||
+      (mc.parent?.type === "COMPONENT_SET" && mc.parent.key === targetComponentKey))) {
+      instances.push({
+        pageId: page.id,
+        pageName: page.name,
+        nodeId: n.id,
+        nodeName: n.name,
+        variantName: mc.name
+      });
+    }
+  }
 }
 
 return { instances, totalInstances: instances.length };

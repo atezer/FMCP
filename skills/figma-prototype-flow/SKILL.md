@@ -123,8 +123,13 @@ Eşleşme yoksa rol = `Generic`; heuristic'te kullanıcıya sorulur.
 Her frame içinde:
 
 ```js
+// mainComponent okuması dynamic-page'de throw eder; ana bileşen adlarını önce async çöz.
+const mainNames = new Map();
+for (const inst of frame.findAllWithCriteria({ types: ["INSTANCE"] })) {
+  mainNames.set(inst.id, (await inst.getMainComponentAsync())?.name);
+}
 frame.findAll(n =>
-  (n.type === "INSTANCE" && /button|btn|cta|link|action/i.test((n.mainComponent?.name || n.name))) ||
+  (n.type === "INSTANCE" && /button|btn|cta|link|action/i.test((mainNames.get(n.id) || n.name))) ||
   (n.type === "TEXT" && n.parent?.type !== "TEXT" && /^(Giriş|Kayıt|Şifre|Devam|Geri|İptal|Tamam|Login|Sign|Back|Cancel|Submit|Continue)/i.test(n.characters || "")) ||
   (n.type === "FRAME" && /clickable|hotspot|tappable/i.test(n.name))
 )

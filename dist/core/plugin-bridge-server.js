@@ -18,10 +18,13 @@
 import { WebSocketServer } from "ws";
 import { createServer, get as httpGet, request as httpRequest } from "http";
 import { execSync } from "child_process";
+import { createHash } from "node:crypto";
 import { logger } from "./logger.js";
 import { auditTool, auditPlugin } from "./audit-log.js";
 import { FMCP_VERSION } from "./version.js";
 const HEARTBEAT_INTERVAL_MS = 3000;
+/** A sibling-reported version must look like a version (it ends up in text the AI reads). */
+const SAFE_VERSION = /^v?\d+(\.\d+){0,3}(-[\w.]+)?$/;
 const MIN_PORT = 5454;
 const MAX_PORT = 5470;
 const STALE_PORT_RETRY_DELAY_MS = 1500;
@@ -45,6 +48,10 @@ export function isAllowedOrigin(origin) {
         return true;
     return /^https:\/\/([a-z0-9-]+\.)*figma\.com$/i.test(origin);
 }
+/** First 8 hex chars of sha256(token). Never returns or logs the token itself. */
+export function tokenFingerprint(token) {
+    return createHash("sha256").update(token).digest("hex").slice(0, 8);
+}
 export class PluginBridgeServer {
     constructor(port, options) {
         this.wss = null;
@@ -56,9 +63,15 @@ export class PluginBridgeServer {
         this.clientIdCounter = 0;
         /** v1.9.1+ Sibling bridge discovery state — cached list of active fmcp ports. */
         this.knownSiblings = [];
+        /** v1.10.2+: per-port details of the siblings above (version etc.). */
+        this.siblingInfo = new Map();
+        /** v1.10.2+: listeners notified whenever the set of connected clients/files changes. */
+        this.clientsChangedListeners = new Set();
         this.siblingProbeInterval = null;
         /** Figma REST API token (in-memory only, never written to disk). */
         this.figmaRestToken = null;
+        /** v1.10.2+: true once at least one sibling probe has completed (K6). */
+        this.siblingsProbed = false;
         /** Last error message when bridge could not bind (port conflict, etc.) */
         this.startError = null;
         /**
@@ -72,6 +85,9 @@ export class PluginBridgeServer {
         this.lastClientChangeAt = Date.now();
         /** Internal resolve callback for async listen flow. */
         this._listenResolve = null;
+        this.siblingPorts =
+            options?.siblingPorts ??
+                Array.from({ length: MAX_PORT - MIN_PORT + 1 }, (_, i) => MIN_PORT + i);
         const clamped = Math.max(MIN_PORT, Math.min(MAX_PORT, port));
         this.preferredPort = clamped;
         this.port = clamped;
@@ -202,6 +218,43 @@ export class PluginBridgeServer {
         }
         return undefined;
     }
+    /**
+     * v1.10.2: subscribe to client set changes (connect, handshake "ready", disconnect).
+     * Used by the MCP layer to drop response-cache entries that may belong to another file.
+     * Returns an unsubscribe function.
+     */
+    onClientsChanged(cb) {
+        this.clientsChangedListeners.add(cb);
+        return () => this.clientsChangedListeners.delete(cb);
+    }
+    notifyClientsChanged() {
+        for (const cb of this.clientsChangedListeners) {
+            try {
+                cb();
+            }
+            catch (err) {
+                logger.warn({ err }, "Plugin bridge: clients-changed listener failed");
+            }
+        }
+    }
+    /**
+     * v1.10.2: the client a request with this fileKey (or none) is routed to right now.
+     * Mirrors request() routing without sending anything. Null when nothing matches.
+     */
+    resolveRoutedClient(fileKey) {
+        const c = this.resolveClient(fileKey);
+        if (!c || c.ws.readyState !== 1)
+            return null;
+        return { clientId: c.clientId, fileKey: c.fileKey, fileName: c.fileName };
+    }
+    /** Number of requests awaiting a plugin response. */
+    getPendingRequestCount() {
+        return this.pending.size;
+    }
+    /** v1.10.2: last known details of sibling bridges (other ports, other versions). */
+    getSiblingBridges() {
+        return [...this.siblingInfo.values()].sort((a, b) => a.port - b.port);
+    }
     getDefaultClient() {
         let latest;
         for (const client of this.clients.values()) {
@@ -266,6 +319,7 @@ export class PluginBridgeServer {
         this.clients.delete(clientId);
         this.lastClientChangeAt = Date.now();
         this.rejectPendingForClient(clientId, reason);
+        this.notifyClientsChanged();
         auditPlugin(this.auditLogPath, "plugin_disconnect");
         logger.info({ clientId, fileKey: info.fileKey, fileName: info.fileName }, "Plugin bridge: client disconnected (%s)", reason);
     }
@@ -314,6 +368,12 @@ export class PluginBridgeServer {
                             idleSeconds: typeof data.idleSeconds === "number"
                                 ? data.idleSeconds
                                 : undefined,
+                            // v1.9.x+ bridges report their version; very old ones don't → null
+                            version: typeof data.version === "string" &&
+                                data.version.length <= 32 &&
+                                SAFE_VERSION.test(data.version)
+                                ? data.version
+                                : null,
                         });
                     }
                     catch {
@@ -333,11 +393,22 @@ export class PluginBridgeServer {
      * Parallel probe, ~2-3s worst case. Errors are swallowed (silent — port inactive).
      * Node.js network errors stay in server stdout, NEVER leak to plugin browser DevTools.
      */
-    async probeSiblingBridges() {
+    async probeSiblingBridges(ports = this.siblingPorts) {
+        const infos = await this.probeSiblingInfo(ports);
+        this.siblingInfo = new Map(infos.map((i) => [i.port, i]));
+        this.siblingsProbed = true;
+        return infos.map((i) => i.port);
+    }
+    /** v1.10.2: has a sibling probe finished yet? (false → empty sibling info means "not known yet") */
+    hasProbedSiblings() {
+        return this.siblingsProbed;
+    }
+    /** v1.10.2: like probeSiblingBridges but returns per-port details (version, clients). Port list is injectable for tests. */
+    async probeSiblingInfo(ports) {
         const discovered = [];
         const host = "127.0.0.1";
         const probes = [];
-        for (let p = MIN_PORT; p <= MAX_PORT; p++) {
+        for (const p of ports) {
             if (p === this.port)
                 continue;
             probes.push((async () => {
@@ -347,7 +418,14 @@ export class PluginBridgeServer {
                         return;
                     const status = await this.probeStatus(p, host);
                     if (status.uptime >= 0)
-                        discovered.push(p);
+                        discovered.push({
+                            port: p,
+                            version: status.version ?? null,
+                            clients: status.clients,
+                            uptime: status.uptime,
+                            idleSeconds: status.idleSeconds,
+                            checkedAt: Date.now(),
+                        });
                 }
                 catch {
                     /* silent */
@@ -355,7 +433,7 @@ export class PluginBridgeServer {
             })());
         }
         await Promise.all(probes);
-        return discovered.sort((a, b) => a - b);
+        return discovered.sort((a, b) => a.port - b.port);
     }
     /**
      * v1.9.1+ Broadcast activeBridges update to all connected plugin clients.
@@ -365,6 +443,11 @@ export class PluginBridgeServer {
         const msg = JSON.stringify({
             type: "activeBridgesUpdate",
             activeBridges: this.knownSiblings,
+            // v1.10.2: optional, older plugins ignore it
+            siblings: this.getSiblingBridges().map((b) => ({
+                port: b.port,
+                version: b.version,
+            })),
         });
         for (const client of this.clients.values()) {
             if (client.ws.readyState === 1) {
@@ -525,6 +608,7 @@ export class PluginBridgeServer {
                 connectedAt: Date.now(),
             };
             this.clients.set(clientId, clientInfo);
+            this.notifyClientsChanged();
             let handshakeDone = false;
             logger.info({ port: this.port, clientId, totalClients: this.clients.size }, "Plugin bridge: new plugin connected");
             auditPlugin(this.auditLogPath, "plugin_connect");
@@ -557,6 +641,7 @@ export class PluginBridgeServer {
                         clientInfo.fileName = incomingFileName;
                         clientInfo.pluginVersion = incomingPluginVersion;
                         handshakeDone = true;
+                        this.notifyClientsChanged();
                         logger.info({
                             clientId,
                             fileKey: incomingFileKey,
@@ -571,6 +656,11 @@ export class PluginBridgeServer {
                             multiClient: true,
                             clientName: this.clientName,
                             activeBridges: this.knownSiblings, // v1.9.1+ — cache'ten, 0ms overhead
+                            // v1.10.2: optional per-sibling version info (older plugins ignore it)
+                            siblings: this.getSiblingBridges().map((b) => ({
+                                port: b.port,
+                                version: b.version,
+                            })),
                         }));
                         return;
                     }
@@ -589,7 +679,9 @@ export class PluginBridgeServer {
                         const token = msg
                             .token;
                         if (token) {
-                            this.setFigmaRestToken(token);
+                            const fromClient = this.clients.get(clientId);
+                            const origin = fromClient?.fileName ?? fromClient?.fileKey ?? clientId;
+                            this.setFigmaRestToken(token, `plugin-ui:${origin}`);
                             logger.info({ clientId }, "Plugin bridge: REST API token set via plugin UI");
                         }
                         return;
@@ -725,6 +817,13 @@ export class PluginBridgeServer {
             this.startError = msg;
             console.error(`\n⚠️  ${msg}\n`);
             logger.error(msg);
+            // K6: no listener means no periodic probe, yet this is exactly when the caller
+            // needs the sibling list — probe once so get_status can show who holds the ports.
+            void this.probeSiblingBridges()
+                .then((siblings) => {
+                this.knownSiblings = siblings;
+            })
+                .catch(() => undefined);
             this._listenResolve?.(false);
             this._listenResolve = null;
             return;
@@ -835,7 +934,8 @@ export class PluginBridgeServer {
      * If fileKey is specified, routes to the client serving that file.
      * Otherwise routes to the most recently connected client.
      */
-    async request(method, params, fileKey) {
+    async request(method, params, fileKey, timeoutMs) {
+        const effectiveTimeoutMs = timeoutMs ?? this.requestTimeoutMs;
         let client = this.resolveClient(fileKey);
         // If no client found, wait briefly for plugin "ready" (race condition: plugin connected but fileKey not yet set)
         if (!client || client.ws.readyState !== 1) {
@@ -859,9 +959,9 @@ export class PluginBridgeServer {
             const timeout = setTimeout(() => {
                 if (this.pending.delete(id)) {
                     auditTool(this.auditLogPath, method, false, "timeout", Date.now() - startTime);
-                    reject(new Error(`Plugin bridge request '${method}' timed out after ${this.requestTimeoutMs}ms`));
+                    reject(new Error(`Plugin bridge request '${method}' timed out after ${effectiveTimeoutMs}ms`));
                 }
-            }, this.requestTimeoutMs);
+            }, effectiveTimeoutMs);
             this.pending.set(id, {
                 resolve: resolve,
                 reject,
@@ -936,8 +1036,13 @@ export class PluginBridgeServer {
         this.pending.clear();
     }
     // ---- Figma REST API token management (in-memory only) ----
-    setFigmaRestToken(token) {
-        this.figmaRestToken = { token, setAt: Date.now() };
+    setFigmaRestToken(token, setBy) {
+        this.figmaRestToken = {
+            token,
+            setAt: Date.now(),
+            fingerprint: tokenFingerprint(token),
+            ...(setBy ? { setBy } : {}),
+        };
         logger.info("Figma REST API token set (in-memory)");
         // Broadcast to all connected plugins
         for (const client of this.clients.values()) {
@@ -964,6 +1069,10 @@ export class PluginBridgeServer {
                 }
             }
         }
+    }
+    /** Name of the AI client this bridge was started by (Claude, Cursor, ...; "MCP" when unknown). */
+    getClientName() {
+        return this.clientName;
     }
     getFigmaRestToken() {
         return this.figmaRestToken;

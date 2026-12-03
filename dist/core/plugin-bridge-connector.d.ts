@@ -23,7 +23,7 @@ export declare class PluginBridgeConnector {
     getComponentByNodeId(nodeId: string): Promise<PluginComponentPayload>;
     executeCodeViaUI(code: string, timeout?: number): Promise<unknown>;
     updateVariable(variableId: string, modeId: string, value: unknown): Promise<PluginCrudResult>;
-    createVariable(name: string, collectionId: string, resolvedType: "COLOR" | "FLOAT" | "STRING" | "BOOLEAN", options?: {
+    createVariable(name: string, collectionId: string, resolvedType: "COLOR" | "FLOAT" | "STRING" | "BOOLEAN" | "EASING" | "TIMING", options?: {
         valuesByMode?: Record<string, unknown>;
         description?: string;
         scopes?: string[];
@@ -55,7 +55,7 @@ export declare class PluginBridgeConnector {
     }): Promise<unknown>;
     batchExportNodes(params: {
         nodeIds: string[];
-        format?: "PNG" | "SVG" | "JPG" | "PDF";
+        format?: "PNG" | "SVG" | "JPG" | "PDF" | "SVG_STRING" | "MP4" | "GIF" | "WEBM";
         scale?: number;
         svgOutlineText?: boolean;
         svgIncludeId?: boolean;
@@ -66,6 +66,7 @@ export declare class PluginBridgeConnector {
             name?: string;
             format?: string;
             base64?: string;
+            svg?: string;
             byteLength?: number;
             error?: string;
         }>;
@@ -193,7 +194,7 @@ export declare class PluginBridgeConnector {
     batchCreateVariables(items: Array<{
         collectionId: string;
         name: string;
-        resolvedType: "COLOR" | "FLOAT" | "STRING" | "BOOLEAN";
+        resolvedType: "COLOR" | "FLOAT" | "STRING" | "BOOLEAN" | "EASING" | "TIMING";
         value?: unknown;
         modeId?: string;
         valuesByMode?: Record<string, unknown>;
@@ -234,6 +235,15 @@ export declare class PluginBridgeConnector {
         nodeId: string;
         name: string;
     }>;
+    getNodeJson(params: Record<string, unknown>): Promise<unknown>;
+    getImageBytes(params: Record<string, unknown>): Promise<unknown>;
+    getSelection(params: Record<string, unknown>): Promise<unknown>;
+    getAnnotations(params: Record<string, unknown>): Promise<unknown>;
+    getDevResources(params: Record<string, unknown>): Promise<unknown>;
+    getMeasurements(params: Record<string, unknown>): Promise<unknown>;
+    getTextSegments(params: Record<string, unknown>): Promise<unknown>;
+    getPluginData(params: Record<string, unknown>): Promise<unknown>;
+    getReactions(params: Record<string, unknown>): Promise<unknown>;
     dispose(): Promise<void>;
 }
 //# sourceMappingURL=plugin-bridge-connector.d.ts.map

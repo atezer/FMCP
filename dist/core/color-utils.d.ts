@@ -10,6 +10,11 @@ export declare function rgbaToHex(color: RGBColor): string;
  * code generation. Throws on invalid input instead of injecting it raw.
  */
 export declare function hexToRgbLiteral(hex: string): string;
-/** Normalize a variable value for parity comparison. Aliases become `alias:<id>`. */
+/**
+ * Normalize a variable value for parity comparison. Aliases become `alias:<id>`.
+ * Colors with alpha < 1 get an `aa` suffix (#rrggbbaa); composed colors ({color, opacity})
+ * are folded into one color; motion easing becomes `easing:<TYPE>[(params)]`; any other
+ * object becomes stable JSON (never "[object Object]").
+ */
 export declare function normalizeTokenValue(value: unknown, _resolvedType?: string): string;
 //# sourceMappingURL=color-utils.d.ts.map

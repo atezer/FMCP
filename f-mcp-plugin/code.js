@@ -6,7 +6,208 @@
 
 // v1.8.0+: Plugin version reported in WebSocket "ready" handshake.
 // Keep in sync with package.json and src/core/version.ts.
-var FMCP_PLUGIN_VERSION = '1.10.1';
+var FMCP_PLUGIN_VERSION = '1.10.2';
+
+// ---------------------------------------------------------------------------
+// Shared pure helpers (compat + honest-result slice). Function declarations are
+// hoisted, so every scanner below can use them. They only read values BY NAME:
+// host objects (nodes, styles, variables) expose just ["id"] to Object.keys.
+// ---------------------------------------------------------------------------
+function fmcpIsMixed(v) {
+  try { return typeof figma !== 'undefined' && figma.mixed !== undefined && v === figma.mixed; } catch (e) { return false; }
+}
+
+// Plain-data deep copy of API values (effects, paints, reactions, style fields).
+// Copies keys generically (never whitelists), maps figma.mixed to 'mixed', drops
+// functions, tolerates throwing getters and cycles.
+function fmcpClone(v, depth, seen) {
+  depth = depth || 0;
+  if (v === null || v === undefined) return v;
+  var t = typeof v;
+  if (t === 'symbol') return fmcpIsMixed(v) ? 'mixed' : String(v.description || 'symbol');
+  if (t === 'function') return undefined;
+  if (t !== 'object') return v;
+  if (depth > 12) return '[max depth]';
+  seen = seen || [];
+  if (seen.indexOf(v) !== -1) return '[circular]';
+  seen.push(v);
+  var out;
+  if (Array.isArray(v)) {
+    out = [];
+    for (var i = 0; i < v.length; i++) {
+      var item;
+      try { item = fmcpClone(v[i], depth + 1, seen); } catch (e) { item = { __error: true, message: String(e && e.message || e) }; }
+      out.push(item === undefined ? null : item);
+    }
+  } else {
+    out = {};
+    var keys = [];
+    try { keys = Object.keys(v); } catch (e) { keys = []; }
+    for (var k = 0; k < keys.length; k++) {
+      var val;
+      try { val = fmcpClone(v[keys[k]], depth + 1, seen); } catch (e2) { val = { __error: true, message: String(e2 && e2.message || e2) }; }
+      if (val !== undefined) out[keys[k]] = val;
+    }
+  }
+  seen.pop();
+  return out;
+}
+
+// One top-level note instead of per-node markers: how many nodes had children cut at the depth cap.
+function fmcpWithDepthSummary(data, opts, depth) {
+  if (opts && opts._cut && opts._cut.nodes > 0) data._depthTruncated = { depth: depth, nodes: opts._cut.nodes };
+  return data;
+}
+
+// Non-empty string style id (figma.mixed / '' / undefined are all "no single style").
+function fmcpHasStyleId(node, prop) {
+  try { var s = node[prop]; return typeof s === 'string' && s !== ''; } catch (e) { return false; }
+}
+
+// Is paint #index of node[field] ('fills'|'strokes') bound to a color variable?
+// node.boundVariables.<field> is index-aligned with the paints array (verified
+// live); SolidPaint.boundVariables.color covers the paint-level form.
+function fmcpPaintIsBound(node, field, paint, index) {
+  try {
+    var nbv = node.boundVariables && node.boundVariables[field];
+    if (nbv && (Array.isArray(nbv) ? nbv[index] : true)) return true;
+  } catch (e) { /* ignore */ }
+  try {
+    var pbv = paint && paint.boundVariables;
+    if (pbv && pbv.color) return true;
+  } catch (e2) { /* ignore */ }
+  return false;
+}
+
+// Classify every paint of node[field] without ever calling a non-solid paint
+// "hardcoded": SOLID paints are bound / styled / unbound; GRADIENT_*, IMAGE,
+// VIDEO, PATTERN, SHADER and unknown newer types are only counted by type.
+// skipHidden: ignore paints with visible === false.
+function fmcpClassifyPaints(node, field, skipHidden) {
+  var res = { solidBound: 0, solidStyled: 0, solidUnbound: 0, unboundIndexes: [], nonSolid: {}, nonSolidTotal: 0, mixed: false, boundIds: [] };
+  var paints;
+  try { paints = node[field]; } catch (e) { return res; }
+  if (fmcpIsMixed(paints)) { res.mixed = true; return res; }
+  if (!Array.isArray(paints)) return res;
+  var styled = fmcpHasStyleId(node, field === 'fills' ? 'fillStyleId' : 'strokeStyleId');
+  for (var i = 0; i < paints.length; i++) {
+    var p = paints[i];
+    if (!p) continue;
+    if (skipHidden && p.visible === false) continue;
+    if (p.type === 'SOLID') {
+      if (fmcpPaintIsBound(node, field, p, i)) {
+        res.solidBound++;
+        try {
+          var nb = node.boundVariables && node.boundVariables[field];
+          var al = Array.isArray(nb) ? nb[i] : nb;
+          if (!al && p.boundVariables) al = p.boundVariables.color;
+          res.boundIds.push((al && al.id) || 'unknown');
+        } catch (e3) { res.boundIds.push('unknown'); }
+      } else if (styled) {
+        res.solidStyled++;
+        try { res.boundIds.push('style:' + node[field === 'fills' ? 'fillStyleId' : 'strokeStyleId']); } catch (e4) { res.boundIds.push('style'); }
+      } else {
+        res.solidUnbound++;
+        res.unboundIndexes.push(i);
+      }
+    } else {
+      var tn = typeof p.type === 'string' ? p.type : 'UNKNOWN';
+      res.nonSolid[tn] = (res.nonSolid[tn] || 0) + 1;
+      res.nonSolidTotal++;
+    }
+  }
+  return res;
+}
+
+var FMCP_TYPOGRAPHY_FIELDS = ['fontSize', 'fontFamily', 'fontStyle', 'fontWeight', 'lineHeight', 'letterSpacing', 'paragraphSpacing', 'paragraphIndent'];
+
+// Which typography fields of a text node are bound to variables.
+function fmcpBoundTypographyFields(node) {
+  var out = [];
+  try {
+    var bv = node.boundVariables;
+    if (!bv) return out;
+    for (var i = 0; i < FMCP_TYPOGRAPHY_FIELDS.length; i++) {
+      if (bv[FMCP_TYPOGRAPHY_FIELDS[i]]) out.push(FMCP_TYPOGRAPHY_FIELDS[i]);
+    }
+  } catch (e) { /* ignore */ }
+  return out;
+}
+
+// How a TEXT node gets its typography: 'style' (one text style), 'variables'
+// (typography variables, no style), 'mixed-styled' / 'mixed-unstyled' (several
+// ranges, resolved per range), 'mixed' (ranges not resolvable), or 'none'.
+function fmcpTextTypographySource(node) {
+  var sid;
+  try { sid = node.textStyleId; } catch (e) { sid = ''; }
+  if (typeof sid === 'string' && sid !== '') return 'style';
+  if (fmcpIsMixed(sid)) {
+    try {
+      if (typeof node.getStyledTextSegments === 'function') {
+        var segs = node.getStyledTextSegments(['textStyleId']);
+        if (Array.isArray(segs) && segs.length > 0) {
+          var all = true;
+          for (var i = 0; i < segs.length; i++) {
+            var s = segs[i] && segs[i].textStyleId;
+            if (!(typeof s === 'string' && s !== '')) { all = false; break; }
+          }
+          return all ? 'mixed-styled' : 'mixed-unstyled';
+        }
+      }
+    } catch (e2) { /* fall through */ }
+    return 'mixed';
+  }
+  if (fmcpBoundTypographyFields(node).indexOf('fontSize') !== -1) return 'variables';
+  return 'none';
+}
+
+// Effects: counts of bound / styled / unbound effects (any effect type, incl. GLASS, NOISE, TEXTURE).
+function fmcpClassifyEffects(node) {
+  var res = { total: 0, bound: 0, styled: 0, unbound: 0, mixed: false };
+  var effects;
+  try { effects = node.effects; } catch (e) { return res; }
+  if (fmcpIsMixed(effects)) { res.mixed = true; return res; }
+  if (!Array.isArray(effects)) return res;
+  var styled = fmcpHasStyleId(node, 'effectStyleId');
+  for (var i = 0; i < effects.length; i++) {
+    var ef = effects[i];
+    if (!ef) continue;
+    res.total++;
+    var isBound = false;
+    try { isBound = !!(ef.boundVariables && Object.keys(ef.boundVariables).length > 0); } catch (e2) { /* ignore */ }
+    if (isBound) res.bound++;
+    else if (styled) res.styled++;
+    else res.unbound++;
+  }
+  return res;
+}
+
+// Text fill colour source for a TEXT node (single fill list or per-range fills when mixed).
+function fmcpTextColorState(node) {
+  var cls = fmcpClassifyPaints(node, 'fills', false);
+  if (!cls.mixed) {
+    if (cls.solidBound + cls.solidStyled + cls.solidUnbound === 0) return null;
+    return cls.solidUnbound === 0 ? 'bound' : 'unbound';
+  }
+  try {
+    if (typeof node.getStyledTextSegments === 'function') {
+      var segs = node.getStyledTextSegments(['fills', 'fillStyleId']);
+      if (Array.isArray(segs) && segs.length > 0) {
+        var allBound = true;
+        for (var i = 0; i < segs.length; i++) {
+          var seg = segs[i] || {};
+          var segStyled = typeof seg.fillStyleId === 'string' && seg.fillStyleId !== '';
+          var fl = Array.isArray(seg.fills) ? seg.fills : [];
+          for (var j = 0; j < fl.length; j++) {
+            if (fl[j] && fl[j].type === 'SOLID' && !segStyled && !(fl[j].boundVariables && fl[j].boundVariables.color)) allBound = false;
+          }
+        }
+        return allBound ? 'bound' : 'unbound';
+      }
+    }
+  } catch (e) { /* fall through */ }
+  return 'mixed';
+}
 
 /**
  * v1.9.6: Post-execute scan — figma_execute sonrasında oluşturulan node'ları
@@ -31,69 +232,99 @@ async function postExecuteScan(result) {
   var maxViolations = 10;
   var maxNodes = 500; // safety cap per subtree
   var totalChecked = 0;
+  var violationsTotal = 0; // real count (the list itself stays capped)
+  var nodesCappedRoots = 0;
+  var nodesNotScanned = 0;
+  var seenIds = {};            // roots may be nested: never scan (or count) a node twice
+  var maxTotalNodes = 5000;    // total budget across all roots
+  var unresolvedTexts = 0;     // texts whose ranges could not be read (neither pass nor fail)
 
-  for (var i = 0; i < nodeIds.length && violations.length < maxViolations; i++) {
+  function addViolation(v) {
+    violationsTotal++;
+    if (violations.length < maxViolations) violations.push(v);
+  }
+
+  for (var i = 0; i < nodeIds.length; i++) {
     var root;
-    try { root = await figma.getNodeByIdAsync(nodeIds[i]); } catch (e) { continue; }
+    try { root = await fmcpNodeById(nodeIds[i]); } catch (e) { continue; }
     if (!root) continue;
     var stack = [root];
     var visited = 0;
-    while (stack.length > 0 && visited < maxNodes) {
-      var n = stack.pop(); visited++; totalChecked++;
+    while (stack.length > 0 && visited < maxNodes && totalChecked < maxTotalNodes) {
+      var n = stack.pop();
       if (!n) continue;
+      if (n.id !== undefined) {
+        if (seenIds[n.id]) continue;
+        seenIds[n.id] = true;
+      }
+      visited++; totalChecked++;
 
-      // Fill check (skip instances — their bindings come from main component)
-      if (Array.isArray(n.fills) && n.type !== 'INSTANCE') {
-        for (var fi = 0; fi < n.fills.length; fi++) {
-          var fl = n.fills[fi];
-          if (fl && fl.visible !== false && fl.type === 'SOLID') {
-            var fbv = n.boundVariables && n.boundVariables.fills;
-            if (!(fbv && (Array.isArray(fbv) ? fbv[fi] : true)) && violations.length < maxViolations) {
-              violations.push({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_FILL', hint: 'setBoundVariableForPaint cagrisi eksik' });
-            }
-          }
+      // Fill check (skip instances — their bindings come from main component).
+      // Per paint: variable-bound, style-sourced and non-SOLID paints are not violations.
+      if (n.type !== 'INSTANCE') {
+        var fc = fmcpClassifyPaints(n, 'fills', true);
+        for (var fi = 0; fi < fc.solidUnbound; fi++) {
+          addViolation({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_FILL', hint: 'setBoundVariableForPaint cagrisi eksik' });
         }
       }
 
-      if ((n.type === 'FRAME' || n.type === 'COMPONENT') && n.boundVariables !== undefined) {
+      if ((n.type === 'FRAME' || n.type === 'COMPONENT' || n.type === 'SLOT') && n.boundVariables !== undefined) {
         var padProps = ['paddingTop', 'paddingBottom', 'paddingLeft', 'paddingRight'];
-        for (var j = 0; j < padProps.length && violations.length < maxViolations; j++) {
+        for (var j = 0; j < padProps.length; j++) {
           if (typeof n[padProps[j]] === 'number' && n[padProps[j]] > 0 && !(n.boundVariables && n.boundVariables[padProps[j]])) {
-            violations.push({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_PADDING', prop: padProps[j], value: n[padProps[j]] });
+            addViolation({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_PADDING', prop: padProps[j], value: n[padProps[j]] });
           }
         }
         var radProps = ['cornerRadius', 'topLeftRadius', 'topRightRadius', 'bottomLeftRadius', 'bottomRightRadius'];
-        for (var k = 0; k < radProps.length && violations.length < maxViolations; k++) {
+        for (var k = 0; k < radProps.length; k++) {
           if (typeof n[radProps[k]] === 'number' && n[radProps[k]] > 0 && !(n.boundVariables && n.boundVariables[radProps[k]])) {
-            violations.push({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_RADIUS', prop: radProps[k], value: n[radProps[k]] });
+            addViolation({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_RADIUS', prop: radProps[k], value: n[radProps[k]] });
           }
         }
-        if (typeof n.itemSpacing === 'number' && n.itemSpacing > 0 && !(n.boundVariables && n.boundVariables.itemSpacing) && violations.length < maxViolations) {
-          violations.push({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_ITEMSPACING', value: n.itemSpacing });
+        if (typeof n.itemSpacing === 'number' && n.itemSpacing > 0 && !(n.boundVariables && n.boundVariables.itemSpacing)) {
+          addViolation({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_ITEMSPACING', value: n.itemSpacing });
         }
       }
 
-      if (n.type === 'TEXT' && !(n.textStyleId && typeof n.textStyleId === 'string' && n.textStyleId !== '') && violations.length < maxViolations) {
-        violations.push({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_TEXTSTYLE', sample: String(n.characters || '').slice(0, 30) });
+      if (n.type === 'TEXT') {
+        // text style, typography variables, or per-range styles all count as tokenized
+        var src = fmcpTextTypographySource(n);
+        if (src === 'none' || src === 'mixed-unstyled') {
+          addViolation({ nodeId: n.id, nodeName: n.name, category: 'UNBOUND_TEXTSTYLE', sample: String(n.characters || '').slice(0, 30) });
+        } else if (src === 'mixed') {
+          unresolvedTexts++;
+        }
       }
 
       if (n.children) {
         for (var ci = 0; ci < n.children.length; ci++) stack.push(n.children[ci]);
       }
     }
+    if (stack.length > 0) { nodesCappedRoots++; nodesNotScanned += stack.length; }
   }
 
-  return {
+  var out = {
     scanned: true,
     rootsScanned: nodeIds.length,
     totalChecked: totalChecked,
     violationCount: violations.length,
     violations: violations,
-    passed: violations.length === 0,
-    hint: violations.length > 0
-      ? '❌ v1.9.6 post-execute scan: ' + violations.length + ' unbound node tespit edildi. Kodu duzelt — her node icin setBoundVariable/setTextStyleIdAsync cagrisi eksik.'
+    passed: violationsTotal === 0,
+    hint: violationsTotal > 0
+      ? '❌ v1.9.6 post-execute scan: ' + violationsTotal + ' unbound node tespit edildi. Kodu duzelt — her node icin setBoundVariable/setTextStyleIdAsync cagrisi eksik.'
       : '✅ v1.9.6 post-execute scan: Tum node\'lar bound.',
   };
+  // Optional honesty fields (additive): real count + which caps were hit.
+  out.violationsTotal = violationsTotal;
+  if (violationsTotal > violations.length) out.violationsCapped = true;
+  if (unresolvedTexts > 0) out.unresolvedTexts = unresolvedTexts; // ranges unreadable: neither passed nor failed
+  if (nodesCappedRoots > 0) {
+    out.nodesCapped = true;
+    out.nodesCappedRoots = nodesCappedRoots;
+    out.nodesNotScanned = nodesNotScanned; // lower bound: queued nodes never visited
+    out.maxNodesPerRoot = maxNodes;
+  }
+  return out;
 }
 
 // v1.9.5: Metadata summary builder for returnMode='summary' (screenshotsuz)
@@ -101,41 +332,45 @@ async function buildNodeSummary(node, maxDepth) {
   var colorUsage = {}; // role → count
   var textRoleCount = {}; // styleId → { count, samples }
   var unboundHexCount = 0;
+  var nonSolidFillCount = 0;
   var totalNodes = 0;
+  var SCAN_DEPTH = 3;
+  var unscannedChildren = 0; // direct children below the scan-depth cut (lower bound of unscanned nodes)
+  var cutNodes = 0;
 
   function walk(n, depth) {
     totalNodes++;
-    // Fill bound token tracking
-    if (Array.isArray(n.fills)) {
-      for (var fi = 0; fi < n.fills.length; fi++) {
-        var fl = n.fills[fi];
-        if (fl && fl.visible !== false && fl.type === 'SOLID') {
-          var fbv = n.boundVariables && n.boundVariables.fills;
-          var bound = fbv && (Array.isArray(fbv) ? fbv[fi] : true);
-          if (bound) {
-            var role = (Array.isArray(fbv) ? fbv[fi] : fbv).id || 'unknown';
-            colorUsage[role] = (colorUsage[role] || 0) + 1;
-          } else {
-            unboundHexCount++;
-          }
-        }
-      }
+    // Fill tracking: variable-bound, style-sourced, hardcoded SOLID, other paint types
+    var fc = fmcpClassifyPaints(n, 'fills', true);
+    for (var bi = 0; bi < fc.boundIds.length; bi++) {
+      colorUsage[fc.boundIds[bi]] = (colorUsage[fc.boundIds[bi]] || 0) + 1;
     }
+    unboundHexCount += fc.solidUnbound;
+    nonSolidFillCount += fc.nonSolidTotal;
     if (n.type === 'TEXT') {
-      var styleId = n.textStyleId || 'inline';
+      var styleId;
+      try { styleId = n.textStyleId; } catch (e) { styleId = ''; }
+      if (fmcpIsMixed(styleId)) styleId = 'mixed';
+      else styleId = styleId || 'inline';
       if (!textRoleCount[styleId]) textRoleCount[styleId] = { count: 0, samples: [] };
       textRoleCount[styleId].count++;
       if (textRoleCount[styleId].samples.length < 3) {
         textRoleCount[styleId].samples.push(String(n.characters || '').slice(0, 30));
       }
     }
-    if (n.children && depth < 3) { // deep walk but capped
-      for (var ci = 0; ci < n.children.length; ci++) walk(n.children[ci], depth + 1);
+    if (n.children && n.children.length > 0) {
+      if (depth < SCAN_DEPTH) { // deep walk but capped
+        for (var ci = 0; ci < n.children.length; ci++) walk(n.children[ci], depth + 1);
+      } else {
+        cutNodes++;
+        unscannedChildren += n.children.length;
+      }
     }
   }
 
   walk(node, 0);
 
+  var sectionsOmitted = 0;
   function collectSections(n, depth) {
     if (depth > maxDepth) return null;
     var s = {
@@ -150,6 +385,7 @@ async function buildNodeSummary(node, maxDepth) {
         items.push(collectSections(n.children[i], depth + 1));
       }
       s.children = items;
+      if (n.children.length > 20) { s.omitted = n.children.length - 20; sectionsOmitted += s.omitted; }
     }
     return s;
   }
@@ -158,8 +394,16 @@ async function buildNodeSummary(node, maxDepth) {
   var dominantColors = [];
   var colorEntries = Object.keys(colorUsage).map(function (k) { return { role: k, usage: colorUsage[k] }; });
   colorEntries.sort(function (a, b) { return b.usage - a.usage; });
-  for (var ci2 = 0; ci2 < Math.min(colorEntries.length, 5); ci2++) {
-    dominantColors.push({ variableId: colorEntries[ci2].role, usageCount: colorEntries[ci2].usage, bound: true });
+  var dominantStyles = [];
+  for (var ci2 = 0; ci2 < colorEntries.length && dominantColors.length < 5; ci2++) {
+    var role = colorEntries[ci2].role;
+    if (role.indexOf('style:') === 0) continue;
+    dominantColors.push({ variableId: role, usageCount: colorEntries[ci2].usage, bound: true });
+  }
+  for (var si2 = 0; si2 < colorEntries.length && dominantStyles.length < 5; si2++) {
+    if (colorEntries[si2].role.indexOf('style:') === 0) {
+      dominantStyles.push({ styleId: colorEntries[si2].role.slice(6), usageCount: colorEntries[si2].usage, source: 'style' });
+    }
   }
   if (unboundHexCount > 0) {
     dominantColors.push({ variableId: '<hardcoded>', usageCount: unboundHexCount, bound: false });
@@ -171,7 +415,8 @@ async function buildNodeSummary(node, maxDepth) {
     textRoles.push({ styleId: trKeys[tk], count: textRoleCount[trKeys[tk]].count, samples: textRoleCount[trKeys[tk]].samples });
   }
 
-  return {
+  var sections = collectSections(node, 0);
+  var summary = {
     nodeId: node.id,
     name: node.name,
     type: node.type,
@@ -179,21 +424,32 @@ async function buildNodeSummary(node, maxDepth) {
     layoutMode: node.layoutMode || 'NONE',
     childrenCount: node.children ? node.children.length : 0,
     totalNodes: totalNodes,
-    sections: collectSections(node, 0),
+    sections: sections,
     dominantColors: dominantColors,
+    dominantStyles: dominantStyles,
     textRoles: textRoles.slice(0, 10),
     hint: "v1.9.5 summary: Metadata ozeti, gorsel yok. Layout karari icin yeter. Pixel dogrulama gerekirse returnMode='file' veya 'regions'.",
   };
+  // Optional honesty field (additive, only when something was cut): every self-imposed cap with its numbers.
+  var truncation = {};
+  if (cutNodes > 0) truncation.scanDepth = { limit: SCAN_DEPTH, nodesCut: cutNodes, unscannedChildren: unscannedChildren };
+  if (sectionsOmitted > 0) truncation.sectionChildrenOmitted = sectionsOmitted;
+  if (colorEntries.length > dominantColors.length + dominantStyles.length) truncation.dominantColors = { shown: dominantColors.length + dominantStyles.length, total: colorEntries.length };
+  if (textRoles.length > 10) truncation.textRoles = { shown: 10, total: textRoles.length };
+  if (Object.keys(truncation).length > 0) summary.truncation = truncation;
+  if (nonSolidFillCount > 0) summary.nonSolidFills = nonSolidFillCount; // gradients/images/etc: not counted as hardcoded
+  return summary;
 }
 
 // Console log buffer for figma_get_console_logs (no CDP)
 var __consoleLogBuffer = [];
 var __consoleLogLimit = 200;
+var __consoleLogDropped = 0; // lines pushed out of the ring buffer since the last clear
 var _origLog = console.log, _origWarn = console.warn, _origError = console.error;
 function _pushLog(level, args) {
   var arr = Array.prototype.slice.call(args);
   __consoleLogBuffer.push({ level: level, time: Date.now(), args: arr });
-  if (__consoleLogBuffer.length > __consoleLogLimit) __consoleLogBuffer.shift();
+  if (__consoleLogBuffer.length > __consoleLogLimit) { __consoleLogBuffer.shift(); __consoleLogDropped++; }
 }
 console.log = function() { _pushLog('log', arguments); _origLog.apply(console, arguments); };
 console.warn = function() { _pushLog('warn', arguments); _origWarn.apply(console, arguments); };
@@ -275,25 +531,8 @@ var IDENTITY_RETRY_DELAYS = [1000, 3000, 8000, 20000, 60000];
       success: true,
       timestamp: Date.now(),
       fileKey: figma.fileKey || null,
-      variables: variables.map(v => ({
-        id: v.id,
-        name: v.name,
-        key: v.key,
-        resolvedType: v.resolvedType,
-        valuesByMode: v.valuesByMode,
-        variableCollectionId: v.variableCollectionId,
-        scopes: v.scopes,
-        description: v.description,
-        hiddenFromPublishing: v.hiddenFromPublishing
-      })),
-      variableCollections: collections.map(c => ({
-        id: c.id,
-        name: c.name,
-        key: c.key,
-        modes: c.modes,
-        defaultModeId: c.defaultModeId,
-        variableIds: c.variableIds
-      }))
+      variables: variables.map(serializeVariable),
+      variableCollections: collections.map(serializeCollection)
     };
 
     // Send to UI via postMessage
@@ -314,31 +553,78 @@ var IDENTITY_RETRY_DELAYS = [1000, 3000, 8000, 20000, 60000];
   }
 })();
 
-// Helper function to serialize a variable for response
+// Read one field by name; a throwing getter (removed/remote object) yields undefined.
+function fmcpRead(obj, name) {
+  try { return obj[name]; } catch (e) { return undefined; }
+}
+
+// Helper function to serialize a variable for response.
+// Host objects expose only ["id"] to Object.keys, so every field is read BY NAME.
+// valuesByMode is copied as-is (alias values stay explicit
+// {type:'VARIABLE_ALIAS', id} objects; they are never resolved away). Every
+// field below existed before except the additive remote / codeSyntax.
 function serializeVariable(v) {
-  return {
+  var out = {
     id: v.id,
     name: v.name,
     key: v.key,
     resolvedType: v.resolvedType,
-    valuesByMode: v.valuesByMode,
+    valuesByMode: fmcpClone(fmcpRead(v, 'valuesByMode')),
     variableCollectionId: v.variableCollectionId,
-    scopes: v.scopes,
+    scopes: fmcpClone(fmcpRead(v, 'scopes')),
     description: v.description,
     hiddenFromPublishing: v.hiddenFromPublishing
   };
+  var remote = fmcpRead(v, 'remote');
+  if (remote !== undefined) out.remote = remote;
+  var codeSyntax = fmcpRead(v, 'codeSyntax');
+  if (codeSyntax !== undefined) out.codeSyntax = fmcpClone(codeSyntax);
+  return out;
 }
 
-// Helper function to serialize a collection for response
+// Helper function to serialize a collection for response.
+// Extended (brand/theme) collections carry their own values in variableOverrides
+// ({variableId: {extendedModeId: value}}); without them a caller would read the
+// parent's values as the theme's values.
 function serializeCollection(c) {
-  return {
+  var modesRaw = fmcpRead(c, 'modes');
+  var out = {
     id: c.id,
     name: c.name,
     key: c.key,
-    modes: c.modes,
+    modes: Array.isArray(modesRaw) ? modesRaw.map(function (m) {
+      var mo = { modeId: m.modeId, name: m.name };
+      var pm = fmcpRead(m, 'parentModeId');
+      if (pm !== undefined) mo.parentModeId = pm;
+      return mo;
+    }) : modesRaw,
     defaultModeId: c.defaultModeId,
     variableIds: c.variableIds
   };
+  var hidden = fmcpRead(c, 'hiddenFromPublishing');
+  if (hidden !== undefined) out.hiddenFromPublishing = hidden;
+  var remote = fmcpRead(c, 'remote');
+  if (remote !== undefined) out.remote = remote;
+  var isExt = fmcpRead(c, 'isExtension');
+  if (isExt !== undefined) out.isExtension = isExt;
+  if (isExt === true) {
+    out.parentVariableCollectionId = fmcpRead(c, 'parentVariableCollectionId');
+    out.rootVariableCollectionId = fmcpRead(c, 'rootVariableCollectionId');
+    out.variableOverrides = fmcpClone(fmcpRead(c, 'variableOverrides')) || {};
+  }
+  return out;
+}
+
+// ALL_FILLS already covers the fill scopes (frame/shape/text). STROKE_COLOR is a
+// separate group (not a fill scope) and 'FILL_COLOR' is not a VariableScope at all,
+// so neither is a conflict. Returns the first conflicting scope name or null.
+function fmcpScopeConflict(scopeArr) {
+  if (!Array.isArray(scopeArr) || scopeArr.indexOf('ALL_FILLS') === -1) return null;
+  var fillScopes = ['FRAME_FILL', 'SHAPE_FILL', 'TEXT_FILL'];
+  for (var i = 0; i < fillScopes.length; i++) {
+    if (scopeArr.indexOf(fillScopes[i]) !== -1) return fillScopes[i];
+  }
+  return null;
 }
 
 // Helper to convert hex color to Figma RGB (0-1 range)
@@ -383,8 +669,1133 @@ function hexToFigmaRGB(hex) {
   return { r: r, g: g, b: b, a: a };
 }
 
+// ============================================================================
+// Honest results helpers (v1.10.2): safeSerialize, in-flight registry, prop matching
+// Only ADDS optional response fields; existing fields/messages are unchanged.
+// ============================================================================
+
+var FMCP_SER_MAX_DEPTH = 10;
+var FMCP_SER_MAX_ARRAY = 500;
+var FMCP_SER_MAX_KEYS = 200;
+var FMCP_SER_MAX_VALUES = 20000;
+var FMCP_SER_MAX_CHARS = 2000000; // total string characters across one result
+var FMCP_SER_BYTES_INLINE = 256;
+
+// Real Figma nodes expose node-only methods; a plain object that merely has
+// id/type/name keys must NOT be treated as a node. Property access on a removed
+// node can throw, in which case it is still a node (plain objects do not throw here).
+function fmcpIsFigmaNode(val) {
+  try {
+    return typeof val.exportAsync === 'function' || typeof val.getPluginData === 'function';
+  } catch (e) {
+    return true;
+  }
+}
+
+function fmcpCompactNode(val) {
+  var out = { __figmaNode: true };
+  var fields = ['id', 'type', 'name'];
+  // Variables and collections also carry getPluginData but are not scene nodes.
+  var hostKind = null;
+  try {
+    if (typeof val.resolveForConsumer === 'function') hostKind = 'variable';
+    else if (typeof val.getPluginData === 'function' && 'defaultModeId' in val && 'variableIds' in val) hostKind = 'variableCollection';
+  } catch (e) { hostKind = null; }
+  if (hostKind === 'variable') { out = { __figmaVariable: true }; fields = ['id', 'name', 'resolvedType', 'key']; }
+  else if (hostKind === 'variableCollection') { out = { __figmaVariableCollection: true }; fields = ['id', 'name', 'key']; }
+  for (var i = 0; i < fields.length; i++) {
+    try { out[fields[i]] = val[fields[i]]; } catch (e) { out[fields[i]] = null; out.__unreadable = true; }
+  }
+  try { if (val.removed === true) out.removed = true; } catch (e) { out.removed = true; }
+  return out;
+}
+
+function fmcpSerErr(e) {
+  return { __error: true, message: e && e.message ? e.message : String(e) };
+}
+
+// Lossless-as-possible, never throws, never silent: every cut leaves a marker.
+function fmcpSafeSerialize(val, depth, seen, st) {
+  depth = depth || 0;
+  seen = seen || [];
+  st = st || { count: 0 };
+  if (val === null || val === undefined) return val;
+  var t = typeof val;
+  if (t === 'boolean') return val;
+  if (t === 'string') {
+    st.chars = (st.chars || 0) + val.length;
+    if (st.chars > FMCP_SER_MAX_CHARS) return { __truncated: true, reason: 'max total characters', maxChars: FMCP_SER_MAX_CHARS, length: val.length };
+    return val;
+  }
+  if (t === 'number') return isFinite(val) ? val : { __nonFinite: String(val) };
+  if (t === 'bigint') return val.toString();
+  if (t === 'function') return '[function]';
+  if (t === 'symbol') {
+    try { if (typeof figma !== 'undefined' && val === figma.mixed) return { __mixed: true }; } catch (e) {}
+    return { __symbol: String(val) };
+  }
+
+  if (fmcpIsFigmaNode(val)) return fmcpCompactNode(val);
+
+  st.count++;
+  if (st.count > FMCP_SER_MAX_VALUES) {
+    // Say what was lost: kind and item count of the value that was replaced.
+    var lostKind = Array.isArray(val) ? 'array' : 'object';
+    var lostItems = null;
+    try { lostItems = Array.isArray(val) ? val.length : Object.keys(val).length; } catch (e) { lostItems = null; }
+    return { __truncated: true, reason: 'max total values', maxValues: FMCP_SER_MAX_VALUES, kind: lostKind, totalItems: lostItems };
+  }
+  if (depth > FMCP_SER_MAX_DEPTH) return { __truncated: true, reason: 'max depth', maxDepth: FMCP_SER_MAX_DEPTH, depth: depth };
+  if (seen.indexOf(val) !== -1) return { __circular: true };
+
+  seen.push(val);
+  try {
+    var tag = Object.prototype.toString.call(val);
+    var i;
+
+    if (tag === '[object Error]') {
+      var errOut = {};
+      try { errOut.name = val.name; } catch (e) { errOut.name = 'Error'; }
+      try { errOut.message = val.message; } catch (e) { errOut.message = ''; }
+      try {
+        var st2 = val.stack;
+        if (typeof st2 === 'string') {
+          errOut.stack = st2.length > 2048 ? st2.slice(0, 2048) : st2;
+          if (st2.length > 2048) { errOut.stackTruncated = true; errOut.stackLength = st2.length; }
+        }
+      } catch (e) {}
+      // Own enumerable fields (code, nodeId, ...) and cause survive, like they did before.
+      var errKeys = [];
+      try { errKeys = Object.keys(val); } catch (e) { errKeys = []; }
+      for (i = 0; i < errKeys.length && i < FMCP_SER_MAX_KEYS; i++) {
+        var ek = errKeys[i];
+        if (ek === 'name' || ek === 'message' || ek === 'stack') continue;
+        try { errOut[ek] = val[ek] === undefined ? { __undefined: true } : fmcpSafeSerialize(val[ek], depth + 1, seen, st); } catch (e) { errOut[ek] = fmcpSerErr(e); }
+      }
+      try {
+        if (val.cause !== undefined && errOut.cause === undefined) errOut.cause = fmcpSafeSerialize(val.cause, depth + 1, seen, st);
+      } catch (e) { errOut.cause = fmcpSerErr(e); }
+      return errOut;
+    }
+
+    if (tag === '[object RegExp]') return String(val);
+    if (tag === '[object String]' || tag === '[object Number]' || tag === '[object Boolean]') {
+      return fmcpSafeSerialize(val.valueOf(), depth + 1, seen, st);
+    }
+
+    if (tag === '[object Date]') {
+      var ts = val.getTime();
+      return isNaN(ts) ? { __invalidDate: true } : val.toISOString();
+    }
+
+    if (tag.indexOf('ArrayBuffer') !== -1 || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(val))) {
+      var isBuf = tag.indexOf('ArrayBuffer') !== -1;
+      var byteLength = val.byteLength;
+      var bytesOut = { __bytes: true, type: tag.slice(8, -1), byteLength: byteLength };
+      if (!isBuf && typeof val.length === 'number') bytesOut.length = val.length; // element count (not bytes)
+      if (byteLength <= FMCP_SER_BYTES_INLINE) {
+        try {
+          var u8 = isBuf ? new Uint8Array(val) : new Uint8Array(val.buffer, val.byteOffset, byteLength);
+          bytesOut.data = Array.prototype.slice.call(u8);
+        } catch (e) { bytesOut.dataOmitted = true; }
+      } else {
+        bytesOut.dataOmitted = true;
+        bytesOut.inlineLimit = FMCP_SER_BYTES_INLINE;
+      }
+      return bytesOut;
+    }
+
+    if (tag === '[object Map]') {
+      var mapOut = { __map: true, size: val.size, entries: [] };
+      val.forEach(function(v, k) {
+        if (mapOut.entries.length < FMCP_SER_MAX_ARRAY) {
+          try {
+            mapOut.entries.push([fmcpSafeSerialize(k, depth + 1, seen, st), fmcpSafeSerialize(v, depth + 1, seen, st)]);
+          } catch (e) { mapOut.entries.push(fmcpSerErr(e)); }
+        }
+      });
+      if (val.size > FMCP_SER_MAX_ARRAY) { mapOut.__truncated = true; mapOut.kept = mapOut.entries.length; mapOut.totalItems = val.size; }
+      return mapOut;
+    }
+
+    if (tag === '[object Set]') {
+      var setOut = { __set: true, size: val.size, values: [] };
+      val.forEach(function(v) {
+        if (setOut.values.length < FMCP_SER_MAX_ARRAY) {
+          try { setOut.values.push(fmcpSafeSerialize(v, depth + 1, seen, st)); } catch (e) { setOut.values.push(fmcpSerErr(e)); }
+        }
+      });
+      if (val.size > FMCP_SER_MAX_ARRAY) { setOut.__truncated = true; setOut.kept = setOut.values.length; setOut.totalItems = val.size; }
+      return setOut;
+    }
+
+    if (Array.isArray(val)) {
+      var arrOut = [];
+      var n = Math.min(val.length, FMCP_SER_MAX_ARRAY);
+      for (i = 0; i < n; i++) {
+        var item;
+        try {
+          item = val[i];
+          arrOut.push(item === undefined ? { __undefined: true } : fmcpSafeSerialize(item, depth + 1, seen, st));
+        } catch (e) { arrOut.push(fmcpSerErr(e)); }
+      }
+      if (val.length > FMCP_SER_MAX_ARRAY) arrOut.push({ __truncated: true, kept: FMCP_SER_MAX_ARRAY, totalItems: val.length });
+      return arrOut;
+    }
+
+    var out = {};
+    var keys;
+    try { keys = Object.keys(val); } catch (e) { return fmcpSerErr(e); }
+    var totalKeys = keys.length;
+    if (totalKeys > FMCP_SER_MAX_KEYS) keys = keys.slice(0, FMCP_SER_MAX_KEYS);
+    for (i = 0; i < keys.length; i++) {
+      try {
+        var fv = val[keys[i]];
+        out[keys[i]] = fv === undefined ? { __undefined: true } : fmcpSafeSerialize(fv, depth + 1, seen, st);
+      } catch (e) { out[keys[i]] = fmcpSerErr(e); }
+    }
+    if (totalKeys > FMCP_SER_MAX_KEYS) out.__truncatedKeys = { kept: FMCP_SER_MAX_KEYS, total: totalKeys };
+    return out;
+  } finally {
+    seen.pop();
+  }
+}
+
+// In-flight execute registry. A timed-out execute cannot be cancelled in the
+// plugin sandbox; we only mark it and warn the next caller.
+var fmcpInflight = {};
+var fmcpInflightSeq = 0;
+var FMCP_INFLIGHT_MAX = 50;        // registry size cap (oldest entries are evicted)
+var FMCP_PREVIOUS_REPORT_MAX = 10; // entries listed in one response
+var FMCP_INFLIGHT_STALE_MS = 10 * 60 * 1000;
+
+// A timed-out execute whose promise never settles (e.g. a stalled Figma network call) must not read as
+// "still running" forever: after the stale window it is marked stalled and evicted from the registry.
+function fmcpEvictStalled() {
+  var now = Date.now();
+  for (var k in fmcpInflight) {
+    if (!Object.prototype.hasOwnProperty.call(fmcpInflight, k)) continue;
+    var e = fmcpInflight[k];
+    if (e && e.timedOut === true && now - e.startedAt > FMCP_INFLIGHT_STALE_MS) {
+      e.stalled = true;
+      e.finishedAt = e.finishedAt || now;
+      delete fmcpInflight[k];
+    }
+  }
+}
+
+function fmcpRegisterInflight(key, entry) {
+  fmcpEvictStalled();
+  fmcpInflight[key] = entry;
+  var keys = Object.keys(fmcpInflight);
+  if (keys.length > FMCP_INFLIGHT_MAX) {
+    keys.sort(function (a, b) { return Number(a) - Number(b); });
+    for (var i = 0; i < keys.length - FMCP_INFLIGHT_MAX; i++) {
+      if (String(keys[i]) !== String(key)) delete fmcpInflight[keys[i]];
+    }
+  }
+}
+
+// Entries (key + entry) of executes still registered right now.
+function fmcpOverlapStart() {
+  fmcpEvictStalled();
+  var list = [];
+  for (var k in fmcpInflight) {
+    if (Object.prototype.hasOwnProperty.call(fmcpInflight, k)) list.push({ key: k, entry: fmcpInflight[k] });
+  }
+  return list;
+}
+
+// Built when the response is sent: stillRunning reflects the live registry, not the start of this execute.
+function fmcpPreviousReport(startList) {
+  if (!startList || startList.length === 0) return null;
+  fmcpEvictStalled();
+  var now = Date.now();
+  var items = [];
+  var running = 0;
+  for (var i = 0; i < startList.length; i++) {
+    var e = startList[i].entry;
+    var live = Object.prototype.hasOwnProperty.call(fmcpInflight, startList[i].key) && fmcpInflight[startList[i].key] === e;
+    if (live) running++;
+    if (items.length < FMCP_PREVIOUS_REPORT_MAX) {
+      var item = {
+        elapsedMs: (live ? now : (e.finishedAt || now)) - e.startedAt,
+        timedOut: e.timedOut === true,
+        startedAt: e.startedAt,
+        stillRunning: live
+      };
+      if (live && now - e.startedAt > FMCP_INFLIGHT_STALE_MS) item.stale = true;
+      if (e.stalled === true) { item.stale = true; item.stalled = true; }
+      items.push(item);
+    }
+  }
+  var out = { items: items, total: startList.length, stillRunningTotal: running };
+  return out;
+}
+
+function fmcpAttachPrevious(resp, startList) {
+  var rep = fmcpPreviousReport(startList);
+  if (!rep) return;
+  resp._previousStillRunning = rep.items;
+  if (rep.total > rep.items.length) resp._previousStillRunningTotal = rep.total;
+  resp._previousStillRunningNow = rep.stillRunningTotal;
+}
+
+function fmcpFileContext() {
+  try {
+    return { fileName: figma.root.name, fileKey: figma.fileKey || null };
+  } catch (e) {
+    return null;
+  }
+}
+
+// Best effort: the user code is wrapped in "(async function() {\n" + code, so
+// user line = reported line - 1. The sandbox stack format is unverified; if no
+// eval frame is recognised nothing is returned.
+function fmcpParseUserLine(stack) {
+  if (!stack || typeof stack !== 'string') return null;
+  var lines = stack.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    if (!/\beval\b/.test(lines[i])) continue;
+    var m = lines[i].match(/<anonymous>:(\d+):(\d+)\)?\s*$/);
+    if (m) {
+      var line = parseInt(m[1], 10) - 1;
+      if (line >= 1) return { line: line, column: parseInt(m[2], 10) };
+    }
+  }
+  return null;
+}
+
+// Resolve a property name against componentProperties: exact name first, then
+// the "Name#nodeId" suffix form used by TEXT/BOOLEAN/INSTANCE_SWAP properties.
+// matches lists every candidate so callers can report ambiguity.
+function fmcpResolveInstanceProp(props, name) {
+  if (Object.prototype.hasOwnProperty.call(props, name) && props[name] !== undefined) return { key: name, matches: [name] };
+  var matches = [];
+  for (var k in props) {
+    if (k.indexOf(name + '#') === 0) matches.push(k);
+  }
+  return { key: matches.length > 0 ? matches[0] : null, matches: matches };
+}
+
+// ---------------------------------------------------------------------------
+// READ-EVERYTHING handlers (read-only, additive message types):
+//   GET_NODE_JSON, GET_IMAGE_BYTES, GET_SELECTION, GET_ANNOTATIONS,
+//   GET_DEV_RESOURCES, GET_MEASUREMENTS, GET_TEXT_SEGMENTS, GET_PLUGIN_DATA,
+//   GET_REACTIONS.
+// Rules: async APIs only (documentAccess is "dynamic-page"), host objects are
+// read BY NAME (Object.keys on them returns only ["id"]), figma.mixed is
+// reported as 'mixed', every cap is counted and reported, nothing is written.
+// Each handler resolves to the `data` payload or throws (see fmcpReadFail).
+// ---------------------------------------------------------------------------
+var FMCP_READ_DEFAULT_MAX_NODES = 5000;
+var FMCP_READ_MAX_NODES_LIMIT = 50000;
+var FMCP_READ_DEFAULT_MAX_ITEMS = 2000;
+// fmcpClone stops at depth 12; reactions nest deeper (CONDITIONAL blocks hold
+// actions that hold blocks ...). Starting at -18 gives 30 levels of room.
+var FMCP_READ_CLONE_START = -18;
+
+// Failure with extra fields forwarded to the UI (ui.html copies every field of a failed result).
+function fmcpReadFail(message, extra) {
+  var e = new Error(message);
+  e.fmcpExtra = extra || null;
+  return e;
+}
+
+// ---- Network budgets -------------------------------------------------------
+// Several plugin APIs talk to Figma's servers (other pages, dev resources, libraries, exports).
+// Measured live: they can stay pending for 30 s or more, or reject with "Unable to establish
+// connection to Figma after 10 seconds". Every such await gets a budget SMALLER than the request's
+// own UI timeout so the structured error below wins the race instead of an opaque TIMEOUT.
+var FMCP_READ_BUDGETS = {
+  getNode: 10000,
+  loadPage: 15000,
+  categories: 5000,
+  devResources: 12000,
+  getBytes: 20000,
+  getSize: 5000,
+  exportJson: 60000,
+  exportImage: 45000,
+  // No fixed cap: loadAllPagesAsync is a local load that can legitimately take minutes on a big file.
+  // Its budget is the request's own deadline only (fmcpReadBudget); without a known deadline it is not cut.
+  loadAllPages: Infinity,
+  teamLibrary: 20000,
+  importByKey: 15000
+};
+// UI-side timeouts of the nine read requests (ui.html); the request deadline keeps a margin below them.
+var FMCP_READ_UI_TIMEOUTS = {
+  GET_NODE_JSON: 120000, GET_IMAGE_BYTES: 60000, GET_SELECTION: 15000, GET_ANNOTATIONS: 60000,
+  GET_DEV_RESOURCES: 30000, GET_MEASUREMENTS: 30000, GET_TEXT_SEGMENTS: 30000, GET_PLUGIN_DATA: 30000,
+  GET_REACTIONS: 60000,
+  // Older requests that load every page (UI timeouts in ui.html): same deadline rule.
+  GET_LOCAL_COMPONENTS: 120000, SEARCH_LIBRARY_ASSETS: 120000, GET_DOCUMENT_STRUCTURE: 90000
+};
+var FMCP_READ_DEADLINE_MARGIN_MS = 4000;
+var FMCP_READ_MIN_BUDGET_MS = 1000;
+// Where the REST API can answer instead when the plugin API cannot (optional hint on a stall).
+var FMCP_REST_FALLBACKS = {
+  getDevResourcesAsync: 'GET /v1/files/:key/dev_resources?node_ids=<ids>',
+  getNodeByIdAsync: 'GET /v1/files/:key/nodes?ids=<ids>',
+  'exportAsync(JSON_REST_V1)': 'GET /v1/files/:key/nodes?ids=<ids>',
+  getBytesAsync: 'GET /v1/files/:key/images (imageRef -> URL)'
+};
+var FMCP_NETWORK_ERROR_RE = /establish connection|network|offline|timed out|timeout/i;
+
+function fmcpNetworkExtra(api, waitedMs) {
+  var extra = { networkStalled: true, api: api, waitedMs: waitedMs };
+  if (FMCP_REST_FALLBACKS[api]) extra.restFallback = FMCP_REST_FALLBACKS[api];
+  return extra;
+}
+
+function fmcpIsNetworkStall(e) {
+  return !!(e && e.fmcpExtra && e.fmcpExtra.networkStalled === true);
+}
+
+// Races `p` against a budget. `req` (optional) is the read request: its deadline caps the budget.
+// On expiry: rejects with a fmcpReadFail carrying {networkStalled, api, waitedMs, restFallback?}.
+// A late result of `p` is ignored (the handler is attached, so a late rejection is never unhandled).
+// A rejection that looks like a Figma connectivity failure gets the same extra fields (message unchanged).
+function fmcpReadBudget(p, ms, api, req) {
+  var started = Date.now();
+  var budget = ms;
+  if (req && typeof req.__fmcpDeadline === 'number') {
+    budget = Math.min(ms, Math.max(FMCP_READ_MIN_BUDGET_MS, req.__fmcpDeadline - started));
+  } else if (!isFinite(ms)) {
+    return Promise.resolve(p); // no fixed budget and no known deadline: do not cut (pre-1.10.2 behaviour)
+  }
+  return new Promise(function (resolve, reject) {
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      reject(fmcpReadFail('Figma did not answer in time: ' + api + ' did not resolve within ' + budget + ' ms (network stall, or the page is not loaded yet).', fmcpNetworkExtra(api, budget)));
+    }, budget);
+    Promise.resolve(p).then(function (v) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(v);
+    }, function (e) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (e && typeof e === 'object' && !e.fmcpExtra && FMCP_NETWORK_ERROR_RE.test(String(e.message || ''))) {
+        e.fmcpExtra = fmcpNetworkExtra(api, Date.now() - started);
+      }
+      reject(e);
+    });
+  });
+}
+
+// Gives an older (non read-everything) request the deadline of its own UI timeout, minus the safety margin.
+// An already stamped request keeps its deadline.
+function fmcpStampDeadline(msg) {
+  var uiTimeout = msg && FMCP_READ_UI_TIMEOUTS[msg.type];
+  if (typeof uiTimeout === 'number' && typeof msg.__fmcpDeadline !== 'number') {
+    msg.__fmcpDeadline = Date.now() + uiTimeout - FMCP_READ_DEADLINE_MARGIN_MS;
+  }
+  return msg;
+}
+
+// Budgeted figma.getNodeByIdAsync for every handler (the read handlers pass their request for the deadline).
+function fmcpNodeById(id, req) {
+  return fmcpReadBudget(figma.getNodeByIdAsync(id), FMCP_READ_BUDGETS.getNode, 'getNodeByIdAsync', req);
+}
+
+// Never send more than this through the bridge socket: its payload cap is 100 MiB and exceeding it closes
+// the socket (and fails every request pending on it). Measured before sending.
+var FMCP_READ_MAX_TRANSFER = 80 * 1024 * 1024;
+
+// UI preferences: an exact whitelist of keys and value types. Tokens (or anything token-like) never pass.
+function fmcpPrefValueOk(key, val) {
+  if (key === 'advancedOpen') return typeof val === 'boolean';
+  if (key === 'host') return typeof val === 'string' && val.length >= 1 && val.length <= 100 && /^[A-Za-z0-9._:\-\[\]]+$/.test(val);
+  if (key === 'port') return typeof val === 'number' && isFinite(val) && Math.floor(val) === val && val >= 5454 && val <= 5470;
+  return false;
+}
+
+function fmcpReadInt(v, def, min, max) {
+  var n = Number(v);
+  if (v === undefined || v === null || v === '' || isNaN(n)) return def;
+  n = Math.floor(n);
+  return Math.max(min, Math.min(max, n));
+}
+
+function fmcpReadClone(v) { return fmcpClone(v, FMCP_READ_CLONE_START); }
+
+// Counts markers fmcpClone leaves where it had to cut ('[max depth]', '[circular]', {__error}).
+function fmcpReadCountCuts(v, st) {
+  st = st || { n: 0, visited: 0 };
+  if (v === null || v === undefined || st.visited > 200000) return st.n;
+  st.visited++;
+  if (v === '[max depth]' || v === '[circular]') { st.n++; return st.n; }
+  if (typeof v !== 'object') return st.n;
+  if (v.__error === true) { st.n++; return st.n; }
+  if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) fmcpReadCountCuts(v[i], st); }
+  else { for (var k in v) { if (Object.prototype.hasOwnProperty.call(v, k)) fmcpReadCountCuts(v[k], st); } }
+  return st.n;
+}
+
+function fmcpReadUtf8Length(str) {
+  var n = 0;
+  for (var i = 0; i < str.length; i++) {
+    var c = str.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < str.length) { n += 4; i++; }
+    else n += 3;
+  }
+  return n;
+}
+
+async function fmcpReadGetNode(nodeId, req) {
+  if (typeof nodeId !== 'string' || nodeId === '') throw fmcpReadFail('nodeId is required');
+  var node = await fmcpNodeById(nodeId, req);
+  if (!node) throw fmcpReadFail('Node not found: ' + nodeId, { nodeId: nodeId });
+  return node;
+}
+
+// Dynamic-page access: the page that holds a node must be loaded before its
+// descendants are read. Returns the page node (or null for the document).
+async function fmcpReadLoadPageOf(node, req) {
+  var cur = node;
+  for (var guard = 0; cur && guard < 200; guard++) {
+    var t = fmcpRead(cur, 'type');
+    if (t === 'PAGE') {
+      if (typeof fmcpRead(cur, 'loadAsync') === 'function') await fmcpReadBudget(cur.loadAsync(), FMCP_READ_BUDGETS.loadPage, 'page.loadAsync', req);
+      return cur;
+    }
+    if (t === 'DOCUMENT') return null;
+    cur = fmcpRead(cur, 'parent');
+  }
+  return null;
+}
+
+// Depth-first walk with a counted cap. visit(node) runs for every visited node
+// (root first). Returns {visited, capped, maxNodes}; capped=true means nodes were left unvisited.
+function fmcpReadWalk(root, maxNodes, visit) {
+  var stack = [root];
+  var visited = 0;
+  var capped = false;
+  while (stack.length > 0) {
+    if (visited >= maxNodes) { capped = true; break; }
+    var n = stack.pop();
+    visited++;
+    visit(n);
+    var kids = fmcpRead(n, 'children');
+    if (kids && kids.length) {
+      for (var i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  }
+  return { visited: visited, capped: capped, maxNodes: maxNodes };
+}
+
+function fmcpReadNodeRef(n) {
+  return { id: fmcpRead(n, 'id'), name: fmcpRead(n, 'name'), type: fmcpRead(n, 'type') };
+}
+
+// ---- GET_NODE_JSON --------------------------------------------------------
+async function fmcpGetNodeJson(msg) {
+  var node = await fmcpReadGetNode(msg.nodeId, msg);
+  if (typeof fmcpRead(node, 'exportAsync') !== 'function') {
+    throw fmcpReadFail('Node ' + msg.nodeId + ' (type ' + fmcpRead(node, 'type') + ') cannot be exported (no exportAsync).', { nodeId: msg.nodeId, nodeType: fmcpRead(node, 'type') });
+  }
+  await fmcpReadLoadPageOf(node, msg);
+  var res;
+  try {
+    res = await fmcpReadBudget(node.exportAsync({ format: 'JSON_REST_V1' }), FMCP_READ_BUDGETS.exportJson, 'exportAsync(JSON_REST_V1)', msg);
+  } catch (e) {
+    if (fmcpIsNetworkStall(e)) throw e;
+    throw fmcpReadFail('JSON_REST_V1 export failed for node ' + msg.nodeId + ': ' + (e && e.message ? e.message : String(e)) + '. This Figma editor or version may not support the JSON_REST_V1 export format.', { nodeId: msg.nodeId, formatSupported: false });
+  }
+  if (res === null || res === undefined || typeof res !== 'object') {
+    throw fmcpReadFail('JSON_REST_V1 export returned ' + (res === null ? 'null' : typeof res) + ' instead of an object for node ' + msg.nodeId + '.', { nodeId: msg.nodeId });
+  }
+  // As-is: top-level keys of the export (document, components, componentSets, schemaVersion, styles ...).
+  var out = {};
+  var keys = Object.keys(res);
+  for (var i = 0; i < keys.length; i++) out[keys[i]] = res[keys[i]];
+  try {
+    out.sizeBytes = fmcpReadUtf8Length(JSON.stringify(res));
+    if (out.sizeBytes > FMCP_READ_MAX_TRANSFER) {
+      // Over the bridge's socket cap: refuse here, before anything is copied towards the UI.
+      throw fmcpReadFail('JSON_REST_V1 export of node ' + msg.nodeId + ' is ' + out.sizeBytes + ' bytes, over the ' + FMCP_READ_MAX_TRANSFER + ' byte transfer limit. Not returned.', {
+        nodeId: msg.nodeId,
+        tooLarge: true,
+        sizeBytes: out.sizeBytes,
+        limitBytes: FMCP_READ_MAX_TRANSFER,
+        hint: 'Read a smaller node (pass children ids one by one) or use REST GET /v1/files/:key/nodes?ids=<id>&depth=<n>.'
+      });
+    }
+  } catch (e2) {
+    if (e2 && e2.fmcpExtra && e2.fmcpExtra.tooLarge === true) throw e2;
+    out.sizeBytes = null;
+    out.sizeBytesError = e2 && e2.message ? e2.message : String(e2);
+  }
+  if (msg.geometry !== undefined && msg.geometry !== null) {
+    // ExportSettingsREST only has `format` (typings 1.143.0): nothing to pass on.
+    out.geometryRequested = String(msg.geometry);
+    out.geometryApplied = false;
+  }
+  return out;
+}
+
+// ---- GET_IMAGE_BYTES ------------------------------------------------------
+function fmcpReadMime(u8) {
+  if (!u8 || u8.length < 4) return 'application/octet-stream';
+  if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4E && u8[3] === 0x47) return 'image/png';
+  if (u8[0] === 0xFF && u8[1] === 0xD8 && u8[2] === 0xFF) return 'image/jpeg';
+  if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) return 'image/gif';
+  if (u8.length >= 12 && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 && u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) return 'image/webp';
+  return 'application/octet-stream';
+}
+
+async function fmcpGetImageBytes(msg) {
+  var hash = typeof msg.imageHash === 'string' && msg.imageHash !== '' ? msg.imageHash : null;
+  var extra = {};
+  if (!hash) {
+    if (typeof msg.nodeId !== 'string' || msg.nodeId === '') throw fmcpReadFail('imageHash or nodeId is required');
+    var node = await fmcpReadGetNode(msg.nodeId, msg);
+    await fmcpReadLoadPageOf(node, msg);
+    var source = msg.paintSource === 'strokes' ? 'strokes' : 'fills';
+    var arr = fmcpRead(node, source);
+    if (arr === undefined) throw fmcpReadFail('Node ' + msg.nodeId + ' (type ' + fmcpRead(node, 'type') + ') has no ' + source + '.', { nodeId: msg.nodeId });
+    if (fmcpIsMixed(arr)) throw fmcpReadFail('Node ' + msg.nodeId + ' has mixed ' + source + ' (different per text range); pass imageHash directly.', { nodeId: msg.nodeId, mixed: true });
+    var paints = [];
+    for (var i = 0; i < arr.length; i++) {
+      var p = arr[i];
+      paints.push({
+        index: i,
+        type: fmcpRead(p, 'type'),
+        visible: fmcpRead(p, 'visible') !== false,
+        imageHash: fmcpRead(p, 'imageHash') || null,
+        videoHash: fmcpRead(p, 'videoHash') || null
+      });
+    }
+    var chosen = null;
+    if (msg.paintIndex !== undefined && msg.paintIndex !== null) {
+      var pi = Number(msg.paintIndex);
+      if (!(pi >= 0 && pi < paints.length) || pi !== Math.floor(pi)) {
+        throw fmcpReadFail('paintIndex ' + msg.paintIndex + ' is out of range (node has ' + paints.length + ' ' + source + ').', { nodeId: msg.nodeId, paints: paints });
+      }
+      chosen = paints[pi];
+    } else {
+      for (var j = 0; j < paints.length; j++) { if (paints[j].type === 'IMAGE') { chosen = paints[j]; break; } }
+      if (!chosen) {
+        for (var v = 0; v < paints.length; v++) { if (paints[v].type === 'VIDEO') { chosen = paints[v]; break; } }
+      }
+    }
+    if (!chosen) throw fmcpReadFail('Node ' + msg.nodeId + ' has no IMAGE or VIDEO paint in ' + source + '.', { nodeId: msg.nodeId, paints: paints });
+    if (chosen.type === 'VIDEO') {
+      throw fmcpReadFail('The paint is a VIDEO fill: Figma exposes no bytes for video (only the videoHash). This is a hard limit of the plugin API.', { nodeId: msg.nodeId, hardLimit: true, videoHash: chosen.videoHash, paints: paints });
+    }
+    if (chosen.type !== 'IMAGE') throw fmcpReadFail('Paint ' + chosen.index + ' is ' + chosen.type + ', not an image.', { nodeId: msg.nodeId, paints: paints });
+    if (!chosen.imageHash) throw fmcpReadFail('IMAGE paint ' + chosen.index + ' has no imageHash.', { nodeId: msg.nodeId, paints: paints });
+    hash = chosen.imageHash;
+    extra = { nodeId: msg.nodeId, paintSource: source, paintIndex: chosen.index, paints: paints };
+  }
+  var image = figma.getImageByHash(hash);
+  if (!image) throw fmcpReadFail('No image found for hash ' + hash + ' (if this is a video hash: Figma exposes no video bytes).', { imageHash: hash });
+  var bytes = await fmcpReadBudget(image.getBytesAsync(), FMCP_READ_BUDGETS.getBytes, 'getBytesAsync', msg);
+  var size = null;
+  var sizeError = null;
+  try { size = await fmcpReadBudget(image.getSizeAsync(), FMCP_READ_BUDGETS.getSize, 'getSizeAsync', msg); } catch (e) { sizeError = e && e.message ? e.message : String(e); }
+  var u8 = bytes && typeof bytes.byteLength === 'number' ? new Uint8Array(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength) : new Uint8Array(0);
+  var out = {
+    imageHash: hash,
+    mime: fmcpReadMime(u8),
+    width: size ? size.width : null,
+    height: size ? size.height : null,
+    sizeBytes: u8.length,
+    truncated: false
+  };
+  if (sizeError) out.sizeError = sizeError;
+  for (var k in extra) { if (Object.prototype.hasOwnProperty.call(extra, k)) out[k] = extra[k]; }
+  var maxBytes = msg.maxBytes;
+  if (maxBytes !== undefined && maxBytes !== null && Number(maxBytes) >= 0 && u8.length > Number(maxBytes)) {
+    out.tooLarge = true;
+    out.maxBytes = Number(maxBytes);
+    throw fmcpReadFail('Image is ' + u8.length + ' bytes, over maxBytes ' + Number(maxBytes) + '. Not returned (never cut silently).', out);
+  }
+  var base64Bytes = Math.ceil(u8.length / 3) * 4;
+  if (base64Bytes > FMCP_READ_MAX_TRANSFER) {
+    out.tooLarge = true;
+    out.limitBytes = FMCP_READ_MAX_TRANSFER;
+    out.base64Bytes = base64Bytes;
+    out.hint = 'The image is too large to send through the bridge. Export a scaled-down render of the node instead (figma_capture_screenshot / figma_export_nodes), or fetch it through the REST images endpoint.';
+    throw fmcpReadFail('Image is ' + u8.length + ' bytes (' + base64Bytes + ' as base64), over the ' + FMCP_READ_MAX_TRANSFER + ' byte transfer limit. Not returned.', out);
+  }
+  out.bytes = bytes; // Uint8Array; ui.html base64-encodes it and drops this field
+  return out;
+}
+
+// ---- GET_SELECTION --------------------------------------------------------
+async function fmcpGetSelection(msg) {
+  var maxItems = fmcpReadInt(msg.maxItems, 200, 1, 1000);
+  var page = figma.currentPage;
+  var out = { page: { id: fmcpRead(page, 'id'), name: fmcpRead(page, 'name') } };
+  var sel = fmcpRead(page, 'selection');
+  if (!sel || typeof sel.length !== 'number') sel = [];
+  out.count = sel.length;
+  out.maxItems = maxItems;
+  out.selectionTruncated = sel.length > maxItems;
+  var items = [];
+  for (var i = 0; i < sel.length && i < maxItems; i++) {
+    var n = sel[i];
+    var parents = [];
+    var cur = fmcpRead(n, 'parent');
+    for (var g = 0; cur && g < 100; g++) {
+      var ct = fmcpRead(cur, 'type');
+      parents.unshift({ id: fmcpRead(cur, 'id'), name: fmcpRead(cur, 'name'), type: ct });
+      if (ct === 'PAGE' || ct === 'DOCUMENT') break;
+      cur = fmcpRead(cur, 'parent');
+    }
+    var w = fmcpRead(n, 'width');
+    var h = fmcpRead(n, 'height');
+    items.push({
+      id: fmcpRead(n, 'id'),
+      name: fmcpRead(n, 'name'),
+      type: fmcpRead(n, 'type'),
+      width: fmcpIsMixed(w) ? 'mixed' : (w === undefined ? null : w),
+      height: fmcpIsMixed(h) ? 'mixed' : (h === undefined ? null : h),
+      parents: parents,
+      path: parents.map(function(p) { return p.name; }).join(' / ')
+    });
+  }
+  out.selection = items;
+  try {
+    var vp = figma.viewport;
+    out.viewport = {
+      center: fmcpReadClone(fmcpRead(vp, 'center')),
+      zoom: fmcpRead(vp, 'zoom'),
+      bounds: fmcpReadClone(fmcpRead(vp, 'bounds'))
+    };
+  } catch (e) {
+    out.viewport = null;
+    out.viewportError = e && e.message ? e.message : String(e);
+  }
+  try {
+    var pages = fmcpRead(figma.root, 'children') || [];
+    out.pages = [];
+    for (var pi = 0; pi < pages.length; pi++) out.pages.push({ id: fmcpRead(pages[pi], 'id'), name: fmcpRead(pages[pi], 'name') });
+  } catch (e2) { /* pages are a bonus; never fail the selection read */ }
+  return out;
+}
+
+// ---- GET_ANNOTATIONS ------------------------------------------------------
+async function fmcpReadCategories(req) {
+  var map = {};
+  var api = figma.annotations;
+  if (!api || typeof api.getAnnotationCategoriesAsync !== 'function') return { map: map, error: 'figma.annotations.getAnnotationCategoriesAsync is not available in this editor' };
+  try {
+    var cats = await fmcpReadBudget(api.getAnnotationCategoriesAsync(), FMCP_READ_BUDGETS.categories, 'getAnnotationCategoriesAsync', req);
+    for (var i = 0; i < cats.length; i++) {
+      var c = cats[i];
+      map[fmcpRead(c, 'id')] = { id: fmcpRead(c, 'id'), name: fmcpRead(c, 'label'), color: fmcpRead(c, 'color'), isPreset: fmcpRead(c, 'isPreset') };
+    }
+    return { map: map, error: null };
+  } catch (e) {
+    return { map: map, error: e && e.message ? e.message : String(e) };
+  }
+}
+
+function fmcpReadCopyAnnotation(a, cats) {
+  var o = fmcpReadClone(a);
+  if (!o || typeof o !== 'object' || Array.isArray(o)) o = {};
+  var names = ['label', 'labelMarkdown', 'categoryId', 'properties'];
+  for (var i = 0; i < names.length; i++) {
+    var v = fmcpRead(a, names[i]);
+    if (v !== undefined) o[names[i]] = fmcpReadClone(v);
+  }
+  if (typeof o.categoryId === 'string' && o.categoryId !== '') {
+    var cat = cats[o.categoryId];
+    if (cat) o.category = cat;
+    else { o.category = null; o.categoryResolved = false; }
+  }
+  return o;
+}
+
+async function fmcpGetAnnotations(msg) {
+  var root = await fmcpReadGetNode(msg.nodeId, msg);
+  await fmcpReadLoadPageOf(root, msg);
+  var deep = msg.deep === true;
+  var maxNodes = fmcpReadInt(msg.maxNodes, FMCP_READ_DEFAULT_MAX_NODES, 1, FMCP_READ_MAX_NODES_LIMIT);
+  var catInfo = await fmcpReadCategories(msg);
+  var results = [];
+  var total = 0;
+  var unsupported = 0;
+  function visit(n) {
+    var anns = fmcpRead(n, 'annotations');
+    var isRoot = n === root;
+    if (anns === undefined) { unsupported++; if (!isRoot) return; }
+    var list = [];
+    if (anns && anns.length) {
+      for (var i = 0; i < anns.length; i++) list.push(fmcpReadCopyAnnotation(anns[i], catInfo.map));
+    }
+    total += list.length;
+    if (isRoot || list.length > 0) {
+      var ref = fmcpReadNodeRef(n);
+      ref.supported = anns !== undefined;
+      ref.annotationCount = list.length;
+      ref.annotations = list;
+      results.push(ref);
+    }
+  }
+  var walk;
+  if (deep) walk = fmcpReadWalk(root, maxNodes, visit);
+  else { visit(root); walk = { visited: 1, capped: false, maxNodes: maxNodes }; }
+  var out = {
+    nodeId: msg.nodeId,
+    deep: deep,
+    nodesVisited: walk.visited,
+    capped: walk.capped,
+    maxNodes: walk.maxNodes,
+    unsupportedNodes: unsupported,
+    annotationCount: total,
+    results: results
+  };
+  if (catInfo.error) out.categoriesError = catInfo.error;
+  return out;
+}
+
+// ---- GET_DEV_RESOURCES ----------------------------------------------------
+async function fmcpGetDevResources(msg) {
+  var node = await fmcpReadGetNode(msg.nodeId, msg);
+  if (typeof fmcpRead(node, 'getDevResourcesAsync') !== 'function') {
+    throw fmcpReadFail('Node ' + msg.nodeId + ' (type ' + fmcpRead(node, 'type') + ') does not support dev resources (getDevResourcesAsync missing).', { nodeId: msg.nodeId, supported: false });
+  }
+  await fmcpReadLoadPageOf(node, msg);
+  var includeChildren = msg.includeChildren === true;
+  var maxItems = fmcpReadInt(msg.maxItems, FMCP_READ_DEFAULT_MAX_ITEMS, 1, 20000);
+  var list;
+  try {
+    list = await fmcpReadBudget(node.getDevResourcesAsync(includeChildren ? { includeChildren: true } : undefined), FMCP_READ_BUDGETS.devResources, 'getDevResourcesAsync', msg);
+  } catch (e) {
+    if (fmcpIsNetworkStall(e)) { e.fmcpExtra.nodeId = msg.nodeId; throw e; }
+    throw fmcpReadFail('getDevResourcesAsync failed for node ' + msg.nodeId + ': ' + (e && e.message ? e.message : String(e)), { nodeId: msg.nodeId });
+  }
+  list = list || [];
+  var items = [];
+  for (var i = 0; i < list.length && i < maxItems; i++) {
+    var r = list[i];
+    var o = fmcpReadClone(r);
+    if (!o || typeof o !== 'object' || Array.isArray(o)) o = {};
+    var names = ['name', 'url', 'nodeId', 'inheritedNodeId'];
+    for (var k = 0; k < names.length; k++) {
+      var v = fmcpRead(r, names[k]);
+      if (v !== undefined) o[names[k]] = v;
+    }
+    items.push(o);
+  }
+  return {
+    nodeId: msg.nodeId,
+    includeChildren: includeChildren,
+    count: list.length,
+    returned: items.length,
+    capped: list.length > maxItems,
+    maxItems: maxItems,
+    resources: items
+  };
+}
+
+// ---- GET_MEASUREMENTS -----------------------------------------------------
+function fmcpReadMeasureEnd(e) {
+  var n = fmcpRead(e, 'node');
+  return { nodeId: n ? fmcpRead(n, 'id') : null, nodeName: n ? fmcpRead(n, 'name') : null, side: fmcpRead(e, 'side') };
+}
+
+async function fmcpGetMeasurements(msg) {
+  var page;
+  if (typeof msg.pageId === 'string' && msg.pageId !== '') {
+    page = await fmcpReadGetNode(msg.pageId, msg);
+    if (fmcpRead(page, 'type') !== 'PAGE') throw fmcpReadFail('Node ' + msg.pageId + ' is a ' + fmcpRead(page, 'type') + ', not a PAGE.', { pageId: msg.pageId });
+  } else {
+    page = figma.currentPage;
+  }
+  if (typeof fmcpRead(page, 'getMeasurements') !== 'function') {
+    throw fmcpReadFail('getMeasurements is not available on this page/editor.', { supported: false });
+  }
+  if (typeof fmcpRead(page, 'loadAsync') === 'function') await fmcpReadBudget(page.loadAsync(), FMCP_READ_BUDGETS.loadPage, 'page.loadAsync', msg);
+  var maxItems = fmcpReadInt(msg.maxItems, FMCP_READ_DEFAULT_MAX_ITEMS, 1, 20000);
+  var list;
+  try { list = page.getMeasurements(); } catch (e) {
+    throw fmcpReadFail('getMeasurements failed: ' + (e && e.message ? e.message : String(e)), { pageId: fmcpRead(page, 'id') });
+  }
+  list = list || [];
+  var items = [];
+  for (var i = 0; i < list.length && i < maxItems; i++) {
+    var m = list[i];
+    items.push({
+      id: fmcpRead(m, 'id'),
+      start: fmcpReadMeasureEnd(fmcpRead(m, 'start')),
+      end: fmcpReadMeasureEnd(fmcpRead(m, 'end')),
+      offset: fmcpReadClone(fmcpRead(m, 'offset')),
+      freeText: fmcpRead(m, 'freeText')
+    });
+  }
+  return {
+    page: { id: fmcpRead(page, 'id'), name: fmcpRead(page, 'name') },
+    count: list.length,
+    returned: items.length,
+    capped: list.length > maxItems,
+    maxItems: maxItems,
+    measurements: items
+  };
+}
+
+// ---- GET_TEXT_SEGMENTS ----------------------------------------------------
+// Every field of StyledTextSegment (typings 1.143.0) except characters/start/end.
+var FMCP_TEXT_SEGMENT_FIELDS = [
+  'fontSize', 'fontName', 'fontWeight', 'fontStyle',
+  'textDecoration', 'textDecorationStyle', 'textDecorationOffset', 'textDecorationThickness',
+  'textDecorationColor', 'textDecorationSkipInk',
+  'textCase', 'lineHeight', 'letterSpacing', 'fills', 'textStyleId', 'fillStyleId',
+  'listOptions', 'listSpacing', 'indentation', 'paragraphIndent', 'paragraphSpacing',
+  'textWrapStyle', 'hyperlink', 'openTypeFeatures', 'boundVariables', 'textStyleOverrides'
+];
+
+async function fmcpGetTextSegments(msg) {
+  var node = await fmcpReadGetNode(msg.nodeId, msg);
+  if (fmcpRead(node, 'type') !== 'TEXT') {
+    throw fmcpReadFail('Node ' + msg.nodeId + ' is ' + fmcpRead(node, 'type') + ', not TEXT.', { nodeId: msg.nodeId, nodeType: fmcpRead(node, 'type') });
+  }
+  await fmcpReadLoadPageOf(node, msg);
+  var requested = Array.isArray(msg.fields) && msg.fields.length > 0 ? msg.fields : FMCP_TEXT_SEGMENT_FIELDS.slice();
+  var fields = [];
+  var unknownFields = [];
+  for (var i = 0; i < requested.length; i++) {
+    if (FMCP_TEXT_SEGMENT_FIELDS.indexOf(requested[i]) !== -1) { if (fields.indexOf(requested[i]) === -1) fields.push(requested[i]); }
+    else unknownFields.push(String(requested[i]));
+  }
+  if (fields.length === 0) throw fmcpReadFail('No valid fields requested. Valid fields: ' + FMCP_TEXT_SEGMENT_FIELDS.join(', '), { unknownFields: unknownFields, validFields: FMCP_TEXT_SEGMENT_FIELDS });
+  var chars = fmcpRead(node, 'characters');
+  var length = typeof chars === 'string' ? chars.length : null;
+  var start = msg.start !== undefined && msg.start !== null ? fmcpReadInt(msg.start, 0, 0, 1e9) : undefined;
+  var end = msg.end !== undefined && msg.end !== null ? fmcpReadInt(msg.end, 0, 0, 1e9) : undefined;
+  // A range past the text must not read as "every field is unreadable": clamp into [0, length] and say so.
+  var rangeClamped = null;
+  if (length !== null) {
+    if (start !== undefined && start > length) { rangeClamped = rangeClamped || {}; rangeClamped.start = { requested: start, used: length }; start = length; }
+    if (end !== undefined && end > length) { rangeClamped = rangeClamped || {}; rangeClamped.end = { requested: end, used: length }; end = length; }
+  }
+  if (start !== undefined && end !== undefined && end < start) {
+    throw fmcpReadFail('end (' + end + ') must be >= start (' + start + ').', { nodeId: msg.nodeId, rangeError: true, start: start, end: end, characterCount: length });
+  }
+  function call(fl) {
+    return start !== undefined || end !== undefined
+      ? node.getStyledTextSegments(fl, start === undefined ? 0 : start, end === undefined ? length : end)
+      : node.getStyledTextSegments(fl);
+  }
+  var segments;
+  var unavailable = {};
+  var remaining = fields.slice();
+  for (var attempt = 0; attempt < 2; attempt++) {
+    try { segments = call(remaining); break; } catch (e) {
+      if (attempt === 1) throw fmcpReadFail('getStyledTextSegments failed: ' + (e && e.message ? e.message : String(e)), { nodeId: msg.nodeId, fieldsUnavailable: unavailable });
+      // A field this editor cannot read must not hide the others: probe one by one.
+      var ok = [];
+      for (var f = 0; f < remaining.length; f++) {
+        try { call([remaining[f]]); ok.push(remaining[f]); } catch (fe) { unavailable[remaining[f]] = fe && fe.message ? fe.message : String(fe); }
+      }
+      if (ok.length === 0) throw fmcpReadFail('getStyledTextSegments failed for every field: ' + (e && e.message ? e.message : String(e)), { nodeId: msg.nodeId, fieldsUnavailable: unavailable });
+      remaining = ok;
+    }
+  }
+  segments = segments || [];
+  var maxSegments = fmcpReadInt(msg.maxSegments, FMCP_READ_DEFAULT_MAX_ITEMS, 1, 50000);
+  var out = [];
+  for (var s = 0; s < segments.length && s < maxSegments; s++) {
+    var seg = segments[s];
+    var o = {};
+    var names = ['characters', 'start', 'end'].concat(remaining);
+    for (var k = 0; k < names.length; k++) {
+      var v = fmcpRead(seg, names[k]);
+      if (v !== undefined) o[names[k]] = fmcpReadClone(v);
+    }
+    out.push(o);
+  }
+  var result = {
+    nodeId: msg.nodeId,
+    characterCount: length,
+    segmentCount: segments.length,
+    returned: out.length,
+    capped: segments.length > maxSegments,
+    maxSegments: maxSegments,
+    fields: remaining,
+    segments: out
+  };
+  if (rangeClamped) result.rangeClamped = rangeClamped;
+  if (unknownFields.length > 0) result.unknownFields = unknownFields;
+  if (Object.keys(unavailable).length > 0) result.fieldsUnavailable = unavailable;
+  return result;
+}
+
+// ---- GET_PLUGIN_DATA ------------------------------------------------------
+function fmcpReadDataGroup(readKeys, readValue, wanted, maxKeys) {
+  var all = readKeys();
+  var keys = wanted && wanted.length ? wanted.slice() : (all || []).slice();
+  var total = keys.length;
+  var capped = total > maxKeys;
+  if (capped) keys = keys.slice(0, maxKeys);
+  var values = {};
+  var missing = [];
+  for (var i = 0; i < keys.length; i++) {
+    var v = readValue(keys[i]);
+    values[keys[i]] = v;
+    if (wanted && wanted.length && (all || []).indexOf(keys[i]) === -1) missing.push(keys[i]);
+  }
+  var g = { keys: keys, totalKeys: total, capped: capped, maxKeys: maxKeys, values: values };
+  if (wanted && wanted.length) g.missingKeys = missing;
+  return g;
+}
+
+async function fmcpGetPluginData(msg) {
+  var node = await fmcpReadGetNode(msg.nodeId, msg);
+  await fmcpReadLoadPageOf(node, msg);
+  var maxKeys = fmcpReadInt(msg.maxKeys, 500, 1, 5000);
+  var wanted = Array.isArray(msg.keys) ? msg.keys.filter(function(k) { return typeof k === 'string'; }) : null;
+  var out = { nodeId: msg.nodeId, nodeType: fmcpRead(node, 'type') };
+  if (typeof fmcpRead(node, 'getPluginData') === 'function') {
+    out.pluginData = fmcpReadDataGroup(
+      function() { return node.getPluginDataKeys(); },
+      function(k) { return node.getPluginData(k); },
+      wanted, maxKeys
+    );
+    // Figma scopes this to the id of THIS plugin; other plugins' private data is unreadable by design.
+    out.pluginDataScope = 'this plugin id only';
+  } else {
+    out.pluginData = null;
+    out.pluginDataSupported = false;
+  }
+  var ns = msg.sharedNamespace;
+  var namespaces = typeof ns === 'string' && ns !== '' ? [ns] : (Array.isArray(ns) ? ns.filter(function(x) { return typeof x === 'string' && x !== ''; }) : []);
+  if (namespaces.length > 0) {
+    out.shared = {};
+    if (typeof fmcpRead(node, 'getSharedPluginData') !== 'function') {
+      out.sharedSupported = false;
+    } else {
+      for (var i = 0; i < namespaces.length; i++) {
+        (function(namespace) {
+          out.shared[namespace] = fmcpReadDataGroup(
+            function() { return node.getSharedPluginDataKeys(namespace); },
+            function(k) { return node.getSharedPluginData(namespace, k); },
+            wanted, maxKeys
+          );
+        })(namespaces[i]);
+      }
+    }
+  }
+  return out;
+}
+
+// ---- GET_REACTIONS --------------------------------------------------------
+function fmcpReadCopyReaction(r) {
+  var o = fmcpReadClone(r);
+  if (!o || typeof o !== 'object' || Array.isArray(o)) o = {};
+  var names = ['trigger', 'action', 'actions'];
+  for (var i = 0; i < names.length; i++) {
+    if (o[names[i]] === undefined) {
+      var v = fmcpRead(r, names[i]);
+      if (v !== undefined) o[names[i]] = fmcpReadClone(v);
+    }
+  }
+  return o;
+}
+
+async function fmcpGetReactions(msg) {
+  var rootId = typeof msg.nodeId === 'string' && msg.nodeId !== '' ? msg.nodeId : msg.pageId;
+  var root = await fmcpReadGetNode(rootId, msg);
+  var page = await fmcpReadLoadPageOf(root, msg);
+  var deep = msg.deep === true;
+  var maxNodes = fmcpReadInt(msg.maxNodes, FMCP_READ_DEFAULT_MAX_NODES, 1, FMCP_READ_MAX_NODES_LIMIT);
+  var results = [];
+  var total = 0;
+  var unsupported = 0;
+  var cuts = 0;
+  function visit(n) {
+    var rs = fmcpRead(n, 'reactions');
+    var isRoot = n === root;
+    if (rs === undefined) { unsupported++; if (!isRoot) return; }
+    var list = [];
+    if (rs && rs.length) {
+      for (var i = 0; i < rs.length; i++) {
+        var c = fmcpReadCopyReaction(rs[i]);
+        cuts += fmcpReadCountCuts(c);
+        list.push(c);
+      }
+    }
+    total += list.length;
+    if (isRoot || list.length > 0) {
+      var ref = fmcpReadNodeRef(n);
+      ref.supported = rs !== undefined;
+      ref.reactionCount = list.length;
+      ref.reactions = list;
+      results.push(ref);
+    }
+  }
+  var walk;
+  if (deep) walk = fmcpReadWalk(root, maxNodes, visit);
+  else { visit(root); walk = { visited: 1, capped: false, maxNodes: maxNodes }; }
+  var out = {
+    nodeId: rootId,
+    deep: deep,
+    nodesVisited: walk.visited,
+    capped: walk.capped,
+    maxNodes: walk.maxNodes,
+    unsupportedNodes: unsupported,
+    reactionCount: total,
+    clonedCuts: cuts,
+    results: results
+  };
+  var rootIsPage = fmcpRead(root, 'type') === 'PAGE';
+  if (rootIsPage || msg.includeFlowStartingPoints === true) {
+    var holder = rootIsPage ? root : page;
+    if (holder) {
+      var fsp = fmcpRead(holder, 'flowStartingPoints');
+      out.flowStartingPointsPage = { id: fmcpRead(holder, 'id'), name: fmcpRead(holder, 'name') };
+      out.flowStartingPoints = fsp === undefined ? null : fmcpReadClone(fsp);
+    } else {
+      out.flowStartingPoints = null;
+    }
+  }
+  return out;
+}
+
+var FMCP_READ_HANDLERS = {
+  GET_NODE_JSON: fmcpGetNodeJson,
+  GET_IMAGE_BYTES: fmcpGetImageBytes,
+  GET_SELECTION: fmcpGetSelection,
+  GET_ANNOTATIONS: fmcpGetAnnotations,
+  GET_DEV_RESOURCES: fmcpGetDevResources,
+  GET_MEASUREMENTS: fmcpGetMeasurements,
+  GET_TEXT_SEGMENTS: fmcpGetTextSegments,
+  GET_PLUGIN_DATA: fmcpGetPluginData,
+  GET_REACTIONS: fmcpGetReactions
+};
+
+// Same envelope as the older handlers: <TYPE>_RESULT with requestId, success and data / error.
+async function fmcpRunReadHandler(msg) {
+  var resultType = msg.type + '_RESULT';
+  try {
+    var uiTimeout = FMCP_READ_UI_TIMEOUTS[msg.type];
+    if (typeof uiTimeout === 'number') msg.__fmcpDeadline = Date.now() + uiTimeout - FMCP_READ_DEADLINE_MARGIN_MS;
+    var data = await FMCP_READ_HANDLERS[msg.type](msg);
+    figma.ui.postMessage({ type: resultType, requestId: msg.requestId, success: true, data: data });
+  } catch (error) {
+    var failure = { type: resultType, requestId: msg.requestId, success: false, error: error && error.message ? error.message : String(error) };
+    var extra = error && error.fmcpExtra;
+    if (extra && typeof extra === 'object') {
+      for (var k in extra) {
+        if (Object.prototype.hasOwnProperty.call(extra, k) && k !== 'type' && k !== 'requestId' && k !== 'success' && k !== 'error') failure[k] = extra[k];
+      }
+    }
+    figma.ui.postMessage(failure);
+  }
+}
+
 // Listen for requests from UI (e.g., component data requests, write operations)
 figma.ui.onmessage = async (msg) => {
+  fmcpStampDeadline(msg); // requests with a known UI timeout carry their deadline from the moment they arrive
   // Token persistence via figma.clientStorage (survives plugin close/reopen)
   if (msg.type === 'SAVE_TOKEN') {
     try {
@@ -400,6 +1811,13 @@ figma.ui.onmessage = async (msg) => {
     }
     return;
   }
+  if (msg.type === 'GET_TOKEN') {
+    // Authoritative stored token (another plugin window may have changed it). Goes back to our own UI only.
+    var cur = null;
+    try { cur = await figma.clientStorage.getAsync('figmaRestToken'); } catch (e) { /* none */ }
+    figma.ui.postMessage({ type: 'TOKEN_CURRENT', token: cur && cur.token ? cur.token : null, expiresAt: cur && cur.expiresAt ? cur.expiresAt : 0 });
+    return;
+  }
   if (msg.type === 'DELETE_TOKEN') {
     try {
       await figma.clientStorage.deleteAsync('figmaRestToken');
@@ -408,6 +1826,41 @@ figma.ui.onmessage = async (msg) => {
     } catch (e) {
       figma.ui.postMessage({ type: 'TOKEN_DELETED', success: false });
     }
+    return;
+  }
+  // UI preferences (advanced panel, host, last port) via clientStorage; the iframe's
+  // localStorage is not reliable. Never carries a token.
+  if (msg.type === 'SAVE_PREF') {
+    try {
+      var prefKey = msg.key;
+      var prefVal = msg.value;
+      var okVal = fmcpPrefValueOk(prefKey, prefVal);
+      if (okVal) {
+        var prefsRaw = (await figma.clientStorage.getAsync('fmcpPrefs')) || {};
+        var prefs = {};
+        if (prefsRaw && typeof prefsRaw === 'object') {
+          for (var pk in prefsRaw) {
+            if (Object.prototype.hasOwnProperty.call(prefsRaw, pk) && fmcpPrefValueOk(pk, prefsRaw[pk])) prefs[pk] = prefsRaw[pk];
+          }
+        }
+        prefs[prefKey] = prefVal;
+        await figma.clientStorage.setAsync('fmcpPrefs', prefs);
+      }
+    } catch (e) { /* preferences are best-effort */ }
+    return;
+  }
+  if (msg.type === 'LOAD_PREFS') {
+    var loaded = {};
+    try {
+      var stored = await figma.clientStorage.getAsync('fmcpPrefs');
+      if (stored && typeof stored === 'object') {
+        // Only whitelisted keys leave storage (an older build may have stored something else).
+        for (var lk in stored) {
+          if (Object.prototype.hasOwnProperty.call(stored, lk) && fmcpPrefValueOk(lk, stored[lk])) loaded[lk] = stored[lk];
+        }
+      }
+    } catch (e) { /* none */ }
+    figma.ui.postMessage({ type: 'PREFS_LOADED', prefs: loaded });
     return;
   }
   if (msg.type === 'RESIZE_UI') {
@@ -443,19 +1896,40 @@ figma.ui.onmessage = async (msg) => {
     if (!layout || !layout.layoutMode) return null;
     var parts = [];
     var dir = layout.layoutMode === 'HORIZONTAL' ? 'row' : layout.layoutMode === 'VERTICAL' ? 'col' : 'grid';
+    var isGrid = layout.layoutMode === 'GRID';
     if (outputHint === 'tailwind') {
-      parts.push('flex' + (dir === 'row' ? '' : '-col'));
-      if (layout.itemSpacing != null) parts.push('gap-' + Math.round(layout.itemSpacing));
+      if (isGrid) {
+        parts.push('grid');
+        if (layout.gridColumnCount != null) parts.push('grid-cols-' + layout.gridColumnCount);
+        if (layout.gridRowCount != null) parts.push('grid-rows-' + layout.gridRowCount);
+        if (layout.gridColumnGap != null) parts.push('gap-x-' + Math.round(layout.gridColumnGap));
+        if (layout.gridRowGap != null) parts.push('gap-y-' + Math.round(layout.gridRowGap));
+      } else {
+        parts.push('flex' + (dir === 'row' ? '' : '-col'));
+        if (layout.itemSpacing != null) parts.push('gap-' + Math.round(layout.itemSpacing));
+      }
       var p = layout.paddingLeft || layout.paddingRight || layout.paddingTop || layout.paddingBottom;
       if (p != null) parts.push('p-' + Math.round(p));
     } else if (outputHint === 'react') {
-      parts.push('flex ' + dir);
-      if (layout.itemSpacing != null) parts.push('gap ' + layout.itemSpacing);
+      if (isGrid) {
+        parts.push('grid');
+        if (layout.gridColumnCount != null) parts.push('gridTemplateColumns repeat(' + layout.gridColumnCount + ', minmax(0, 1fr))');
+        if (layout.gridRowCount != null) parts.push('gridTemplateRows repeat(' + layout.gridRowCount + ', minmax(0, 1fr))');
+        if (layout.gridColumnGap != null) parts.push('columnGap ' + layout.gridColumnGap);
+        if (layout.gridRowGap != null) parts.push('rowGap ' + layout.gridRowGap);
+      } else {
+        parts.push('flex ' + dir);
+        if (layout.itemSpacing != null) parts.push('gap ' + layout.itemSpacing);
+      }
       if (layout.paddingLeft != null) parts.push('paddingLeft ' + layout.paddingLeft);
       if (layout.paddingTop != null) parts.push('paddingTop ' + layout.paddingTop);
     } else {
       parts.push(dir === 'grid' ? 'grid' : 'flex ' + dir);
-      if (layout.itemSpacing != null) parts.push('gap ' + layout.itemSpacing);
+      if (isGrid) {
+        if (layout.gridColumnCount != null) parts.push('columns ' + layout.gridColumnCount);
+        if (layout.gridRowCount != null) parts.push('rows ' + layout.gridRowCount);
+        if (layout.gridColumnGap != null || layout.gridRowGap != null) parts.push('gap ' + (layout.gridColumnGap || 0) + '/' + (layout.gridRowGap || 0));
+      } else if (layout.itemSpacing != null) parts.push('gap ' + layout.itemSpacing);
       if (layout.paddingLeft != null || layout.paddingTop != null) parts.push('padding ' + (layout.paddingLeft || 0) + '/' + (layout.paddingTop || 0));
     }
     return parts.join(', ');
@@ -498,6 +1972,7 @@ figma.ui.onmessage = async (msg) => {
     }
 
     var incompleteReasons = [];
+    var mixedFields = []; // fields whose value differs inside the node (figma.mixed)
     if (node.description !== undefined && node.description !== '') out.description = node.description;
     var dsName = nameToDsComponent(node.name, node.description);
     if (dsName) { out.roleHint = dsName; out.dsComponent = dsName; }
@@ -512,7 +1987,9 @@ figma.ui.onmessage = async (msg) => {
           var pn = propNames[i];
           var v = props[pn];
           out.suggestedProps[pn] = v;
-          summaryParts.push(pn + '=' + (typeof v === 'string' ? v : String(v)));
+          // componentProperties values are {type, value, ...} objects, not primitives.
+          var pv = (v && typeof v === 'object' && 'value' in v) ? v.value : v;
+          summaryParts.push(pn + '=' + (typeof pv === 'string' ? pv : String(pv)));
         }
         out.variantSummary = summaryParts.join(', ');
       }
@@ -575,6 +2052,7 @@ figma.ui.onmessage = async (msg) => {
         } catch (e) { out.fills = []; }
       } else if ('fills' in node && node.fills !== undefined) {
         out.fills = 'mixed';
+        mixedFields.push('fills');
         incompleteReasons.push('mixed fills');
       }
       if (hasImageFill) { out.hasImageFill = true; incompleteReasons.push('image fill'); }
@@ -582,6 +2060,7 @@ figma.ui.onmessage = async (msg) => {
         try { out.strokes = JSON.parse(JSON.stringify(node.strokes)); } catch (e) { out.strokes = []; }
       } else if ('strokes' in node && node.strokes !== undefined) {
         out.strokes = 'mixed';
+        mixedFields.push('strokes');
         incompleteReasons.push('mixed stroke');
       }
       if ('effects' in node && node.effects && node.effects.length > 0) {
@@ -589,7 +2068,24 @@ figma.ui.onmessage = async (msg) => {
       }
       if ('opacity' in node && node.opacity !== undefined) out.opacity = node.opacity;
       if ('cornerRadius' in node && node.cornerRadius !== undefined && !isMixed(node.cornerRadius)) out.cornerRadius = node.cornerRadius;
+      else if ('cornerRadius' in node && isMixed(node.cornerRadius)) {
+        // Mixed = the four corners differ: say so and give the per-corner values.
+        out.cornerRadius = 'mixed';
+        mixedFields.push('cornerRadius');
+        var radii = {};
+        var radKeys = ['topLeftRadius', 'topRightRadius', 'bottomRightRadius', 'bottomLeftRadius'];
+        for (var rk = 0; rk < radKeys.length; rk++) { if (node[radKeys[rk]] !== undefined) radii[radKeys[rk]] = node[radKeys[rk]]; }
+        out.cornerRadii = radii;
+      }
       if ('strokeWeight' in node && node.strokeWeight !== undefined && !isMixed(node.strokeWeight)) out.strokeWeight = node.strokeWeight;
+      else if ('strokeWeight' in node && isMixed(node.strokeWeight)) {
+        out.strokeWeight = 'mixed';
+        mixedFields.push('strokeWeight');
+        var sw = {};
+        var swKeys = ['strokeTopWeight', 'strokeRightWeight', 'strokeBottomWeight', 'strokeLeftWeight'];
+        for (var wk = 0; wk < swKeys.length; wk++) { if (node[swKeys[wk]] !== undefined) sw[swKeys[wk]] = node[swKeys[wk]]; }
+        out.strokeWeights = sw;
+      }
       if ('strokeAlign' in node) out.strokeAlign = node.strokeAlign;
       /* Variable adı çözümlemesi sadece verbosity full'da (büyük dosyada binlerce getVariableByIdAsync timeout'a yol açar) */
       if (verbosity === 'full' && 'boundVariables' in node && node.boundVariables) {
@@ -606,15 +2102,52 @@ figma.ui.onmessage = async (msg) => {
     }
 
     if (includeTypography && node.type === 'TEXT') {
-      if (node.fontName !== undefined && !isMixed(node.fontName)) out.fontName = node.fontName;
-      else if (node.type === 'TEXT') incompleteReasons.push('font not loaded');
-      if (node.fontSize !== undefined && !isMixed(node.fontSize)) out.fontSize = node.fontSize;
-      if (node.lineHeight !== undefined && !isMixed(node.lineHeight)) out.lineHeight = node.lineHeight;
-      if (node.textStyleId !== undefined && !isMixed(node.textStyleId) && node.textStyleId) out.textStyleId = node.textStyleId;
+      var typoFields = ['fontName', 'fontSize', 'lineHeight', 'textStyleId'];
+      for (var tf = 0; tf < typoFields.length; tf++) {
+        var tfName = typoFields[tf];
+        var tfVal = node[tfName];
+        if (tfVal === undefined) {
+          if (tfName === 'fontName') incompleteReasons.push('font not loaded');
+          continue;
+        }
+        if (isMixed(tfVal)) {
+          // A mixed fontName is not a "font not loaded" problem: the text simply uses several fonts.
+          out[tfName] = 'mixed';
+          mixedFields.push(tfName);
+          if (tfName === 'fontName') incompleteReasons.push('mixed fontName');
+        } else if (tfName === 'textStyleId') {
+          if (tfVal) out.textStyleId = tfVal;
+        } else {
+          out[tfName] = tfVal;
+        }
+      }
+      // Opt-in per-range data (textRanges:true): the API's own segments for the mixed fields.
+      if (opts.textRanges === true && mixedFields.length > 0 && typeof node.getStyledTextSegments === 'function') {
+        try {
+          var segFields = ['fontName', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'textStyleId', 'fills', 'textDecoration', 'textCase'];
+          var segs = node.getStyledTextSegments(segFields);
+          var maxSegs = 100;
+          out.textSegments = fmcpClone(segs.slice(0, maxSegs));
+          if (segs.length > maxSegs) { out.textSegmentsTruncated = { shown: maxSegs, total: segs.length }; }
+        } catch (segErr) {
+          incompleteReasons.push('text ranges unavailable: ' + (segErr && segErr.message ? segErr.message : String(segErr)));
+        }
+      }
     }
 
     if (incompleteReasons.length > 0) out.incompleteReasons = incompleteReasons;
+    if (mixedFields.length > 0) out.mixedFields = mixedFields;
 
+    if (node.children && node.children.length > 0 && currentDepth >= maxDepth) {
+      // Depth cap (max 3). Default responses carry ONE top-level summary (_depthTruncated);
+      // per-node markers only in full verbosity or when the request opts in (truncationMarkers:true).
+      if (opts.truncationMarkers === true || verbosity === 'full') {
+        out.childCount = node.children.length;
+        out.truncatedAtDepth = true;
+      } else if (opts._cut) {
+        opts._cut.nodes++;
+      }
+    }
     if (node.children && node.children.length > 0 && currentDepth < maxDepth) {
       var childPayloads = await Promise.all(node.children.map(function(c) { return buildNodePayload(c, currentDepth + 1, maxDepth, opts); }));
       out.children = childPayloads.filter(Boolean);
@@ -628,6 +2161,12 @@ figma.ui.onmessage = async (msg) => {
   // ============================================================================
   if (msg.type === 'EXECUTE_CODE') {
     var execStartTime = Date.now();
+    // In-flight registry: earlier executes that are still running (e.g. timed out
+    // but not cancellable) are reported to the caller as _previousStillRunning.
+    var execPrevious = fmcpOverlapStart();
+    var execKey = ++fmcpInflightSeq;
+    var execEntry = { startedAt: execStartTime, timedOut: false };
+    fmcpRegisterInflight(execKey, execEntry);
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Executing code, length:', msg.code.length);
 
@@ -647,7 +2186,10 @@ figma.ui.onmessage = async (msg) => {
       var execTimeoutHandle = null;
       var timeoutPromise = new Promise(function(_, reject) {
         execTimeoutHandle = setTimeout(function() {
-          reject(new Error('Execution timed out after ' + timeoutMs + 'ms'));
+          var timeoutErr = new Error('Execution timed out after ' + timeoutMs + 'ms');
+          timeoutErr.__fmcpTimeout = true;
+          execEntry.timedOut = true;
+          reject(timeoutErr);
         }, timeoutMs);
       });
 
@@ -659,14 +2201,32 @@ figma.ui.onmessage = async (msg) => {
         // Log the actual syntax error message
         var syntaxErrorMsg = syntaxError && syntaxError.message ? syntaxError.message : String(syntaxError);
         console.error('🌉 [F-MCP ATezer Bridge] Syntax error in code:', syntaxErrorMsg);
-        figma.ui.postMessage({
+        delete fmcpInflight[execKey];
+        if (execTimeoutHandle) { clearTimeout(execTimeoutHandle); execTimeoutHandle = null; }
+        var syntaxResp = {
           type: 'EXECUTE_CODE_RESULT',
           requestId: msg.requestId,
           success: false,
           error: 'Syntax error: ' + syntaxErrorMsg
-        });
+        };
+        var syntaxCtx = fmcpFileContext();
+        if (syntaxCtx) syntaxResp.fileContext = syntaxCtx;
+        fmcpAttachPrevious(syntaxResp, execPrevious);
+        figma.ui.postMessage(syntaxResp);
         return;
       }
+
+      // Registry cleanup + late-completion log. Also attaches a handler so a
+      // rejection after a timeout is never an unhandled rejection.
+      codePromise.then(function() {
+        execEntry.finishedAt = Date.now();
+        delete fmcpInflight[execKey];
+        if (execEntry.timedOut) console.warn('🌉 [F-MCP ATezer Bridge] Timed-out execute finished late after ' + (Date.now() - execStartTime) + 'ms (its side effects were applied after the timeout response)');
+      }, function(lateErr) {
+        execEntry.finishedAt = Date.now();
+        delete fmcpInflight[execKey];
+        if (execEntry.timedOut) console.warn('🌉 [F-MCP ATezer Bridge] Timed-out execute failed late after ' + (Date.now() - execStartTime) + 'ms: ' + (lateErr && lateErr.message ? lateErr.message : String(lateErr)));
+      });
 
       var result = await Promise.race([
         codePromise,
@@ -711,37 +2271,10 @@ figma.ui.onmessage = async (msg) => {
         console.warn('🌉 [F-MCP ATezer Bridge] ⚠️ Result warning:', resultAnalysis.warning);
       }
 
-      // Safe serialize to prevent silent JSON.stringify failures
-      function safeSerialize(val, depth) {
-        if (depth > 10) return '[nested too deep]';
-        if (val === null || val === undefined) return val;
-        if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string') return val;
-        if (typeof val === 'function' || typeof val === 'symbol') return '[' + typeof val + ']';
-        if (typeof val === 'bigint') return val.toString();
-        // Figma node objects: extract key properties
-        if (val && typeof val === 'object' && val.id && val.type && typeof val.name === 'string') {
-          return { __figmaNode: true, id: val.id, type: val.type, name: val.name };
-        }
-        if (Array.isArray(val)) {
-          if (val.length > 500) {
-            var sliced = val.slice(0, 500).map(function(v) { return safeSerialize(v, depth + 1); });
-            sliced.push({ __truncated: true, totalItems: val.length });
-            return sliced;
-          }
-          return val.map(function(v) { return safeSerialize(v, depth + 1); });
-        }
-        var out = {};
-        var keys = Object.keys(val);
-        if (keys.length > 200) keys = keys.slice(0, 200);
-        for (var i = 0; i < keys.length; i++) {
-          try { out[keys[i]] = safeSerialize(val[keys[i]], depth + 1); } catch (_) { out[keys[i]] = '[unserializable]'; }
-        }
-        return out;
-      }
-
+      // Safe serialize (top-level fmcpSafeSerialize) to prevent silent JSON.stringify failures
       var safeResult;
       try {
-        safeResult = safeSerialize(result, 0);
+        safeResult = fmcpSafeSerialize(result);
         JSON.stringify(safeResult); // validate it actually stringifies
       } catch (serErr) {
         safeResult = { __serializationError: true, message: 'Result could not be serialized: ' + (serErr.message || String(serErr)), resultType: typeof result };
@@ -758,7 +2291,7 @@ figma.ui.onmessage = async (msg) => {
         console.warn('🌉 [F-MCP v1.9.6] Post-execute scan failed:', psErr && psErr.message ? psErr.message : String(psErr));
       }
 
-      figma.ui.postMessage({
+      var okResp = {
         type: 'EXECUTE_CODE_RESULT',
         requestId: msg.requestId,
         success: true,
@@ -770,9 +2303,13 @@ figma.ui.onmessage = async (msg) => {
           fileKey: figma.fileKey || null
         },
         _postExecuteScan: postScan // v1.9.6: BLOCKING signal source for server
-      });
+      };
+      fmcpAttachPrevious(okResp, execPrevious);
+      figma.ui.postMessage(okResp);
 
     } catch (error) {
+      // Kod hiç başlatılamadıysa (ör. msg.code yok) kayıt asılı kalmasın
+      if (!codePromise) delete fmcpInflight[execKey];
       // Kod hata ile bittiğinde de bekleyen timeout timer'ı temizle
       if (typeof execTimeoutHandle !== 'undefined' && execTimeoutHandle) {
         clearTimeout(execTimeoutHandle);
@@ -789,12 +2326,28 @@ figma.ui.onmessage = async (msg) => {
         console.error('🌉 [F-MCP ATezer Bridge] Stack:', errorStack);
       }
 
-      figma.ui.postMessage({
+      var errResp = {
         type: 'EXECUTE_CODE_RESULT',
         requestId: msg.requestId,
         success: false,
         error: errorName + ': ' + errorMsg
-      });
+      };
+      if (error && error.__fmcpTimeout === true) {
+        // Same error text as before; extra fields only. The code keeps running:
+        // the sandbox offers no way to cancel it.
+        errResp.timedOut = true;
+        errResp.stillRunning = true;
+        errResp.startedAt = execStartTime;
+        errResp.timeoutMs = timeoutMs;
+      } else {
+        if (errorStack) errResp.stack = String(errorStack).slice(0, 2048);
+        var userLoc = fmcpParseUserLine(errorStack);
+        if (userLoc) { errResp.line = userLoc.line; errResp.column = userLoc.column; }
+      }
+      var errCtx = fmcpFileContext();
+      if (errCtx) errResp.fileContext = errCtx;
+      fmcpAttachPrevious(errResp, execPrevious);
+      figma.ui.postMessage(errResp);
     }
   }
 
@@ -853,6 +2406,8 @@ figma.ui.onmessage = async (msg) => {
   // CREATE_VARIABLE - Create a new variable in a collection
   // ============================================================================
   else if (msg.type === 'CREATE_VARIABLE') {
+    var cvVariable = null;
+    var cvRolledBack = false;
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Creating variable:', msg.name);
 
@@ -862,19 +2417,46 @@ figma.ui.onmessage = async (msg) => {
         throw new Error('Collection not found: ' + msg.collectionId);
       }
 
-      // Create the variable
-      var variable = figma.variables.createVariable(msg.name, collection, msg.resolvedType);
+      // ---- Validate EVERYTHING before creating, so a bad request leaves no half-made variable
+      // Scopes — validate mutual exclusion
+      var scopeArr = null;
+      if (msg.scopes) {
+        scopeArr = msg.scopes;
+        if (!Array.isArray(scopeArr)) {
+          throw new Error('Invalid scopes: expected an array of scope names');
+        }
+        var scopeConflict = fmcpScopeConflict(scopeArr);
+        if (scopeConflict) {
+          throw new Error('Scope conflict: ALL_FILLS cannot be combined with ' + scopeConflict + '. Use ALL_FILLS alone or use specific fill scopes (FRAME_FILL, SHAPE_FILL, TEXT_FILL, etc.).');
+        }
+      }
 
-      // Set initial values if provided
+      // Values — modeIds must belong to the collection, hex colors must parse
+      var cvValues = [];
       if (msg.valuesByMode) {
+        var validModeIds = null;
+        if (Array.isArray(collection.modes)) {
+          validModeIds = collection.modes.map(function(m) { return m.modeId; });
+        }
         for (var modeId in msg.valuesByMode) {
+          if (validModeIds && validModeIds.indexOf(modeId) === -1) {
+            throw new Error('Invalid modeId "' + modeId + '" for collection "' + collection.name + '". Valid modeIds: ' + validModeIds.join(', '));
+          }
           var value = msg.valuesByMode[modeId];
-          // Convert hex colors
+          // Convert hex colors (throws on malformed hex)
           if (msg.resolvedType === 'COLOR' && typeof value === 'string') {
             value = hexToFigmaRGB(value);
           }
-          variable.setValueForMode(modeId, value);
+          cvValues.push({ modeId: modeId, value: value });
         }
+      }
+
+      // Create the variable; from here on any failure removes it again
+      var variable = figma.variables.createVariable(msg.name, collection, msg.resolvedType);
+      cvVariable = variable;
+
+      for (var vi = 0; vi < cvValues.length; vi++) {
+        variable.setValueForMode(cvValues[vi].modeId, cvValues[vi].value);
       }
 
       // Set description if provided
@@ -882,17 +2464,7 @@ figma.ui.onmessage = async (msg) => {
         variable.description = msg.description;
       }
 
-      // Set scopes if provided — validate mutual exclusion
-      if (msg.scopes) {
-        var scopeArr = msg.scopes;
-        if (scopeArr.indexOf('ALL_FILLS') !== -1) {
-          var fillConflicts = ['FRAME_FILL', 'SHAPE_FILL', 'STROKE_COLOR', 'TEXT_FILL', 'FILL_COLOR'];
-          for (var si = 0; si < fillConflicts.length; si++) {
-            if (scopeArr.indexOf(fillConflicts[si]) !== -1) {
-              throw new Error('Scope conflict: ALL_FILLS cannot be combined with ' + fillConflicts[si] + '. Use ALL_FILLS alone or use specific fill scopes (FRAME_FILL, SHAPE_FILL, TEXT_FILL, etc.).');
-            }
-          }
-        }
+      if (scopeArr) {
         variable.scopes = scopeArr;
       }
 
@@ -907,12 +2479,20 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       console.error('🌉 [F-MCP ATezer Bridge] Create variable error:', error);
-      figma.ui.postMessage({
+      // Roll back a half-made variable (created, then failed while setting values/scopes)
+      if (cvVariable) {
+        try { cvVariable.remove(); cvRolledBack = true; } catch (rmError) {
+          console.warn('🌉 [F-MCP ATezer Bridge] Could not remove half-made variable:', rmError && rmError.message ? rmError.message : String(rmError));
+        }
+      }
+      var cvErrResp = {
         type: 'CREATE_VARIABLE_RESULT',
         requestId: msg.requestId,
         success: false,
         error: error.message || String(error)
-      });
+      };
+      if (cvRolledBack) cvErrResp.variableRemoved = true;
+      figma.ui.postMessage(cvErrResp);
     }
   }
 
@@ -1216,7 +2796,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log(`🌉 [F-MCP ATezer Bridge] Fetching component: ${msg.nodeId}`);
 
-      const node = await figma.getNodeByIdAsync(msg.nodeId);
+      const node = await fmcpNodeById(msg.nodeId);
 
       if (!node) {
         throw new Error(`Node not found: ${msg.nodeId}`);
@@ -1300,6 +2880,18 @@ figma.ui.onmessage = async (msg) => {
       // scope'ta) tanımlı olmalı; iç fonksiyonda tanımlıyken extractComponentData
       // ReferenceError fırlatıyordu ve component envanteri komple çöküyordu.
       var MAX_PROPERTIES = 100;
+      // name/type/defaultValue as before; variantOptions, preferredValues, boundVariables, description only when present.
+      function describePropertyDef(propName, propDef) {
+        var d = { name: propName, type: propDef.type, defaultValue: propDef.defaultValue };
+        if (Array.isArray(propDef.variantOptions)) d.variantOptions = propDef.variantOptions.slice();
+        if (Array.isArray(propDef.preferredValues) && propDef.preferredValues.length > 0) d.preferredValues = fmcpClone(propDef.preferredValues);
+        var pbv = fmcpRead(propDef, 'boundVariables');
+        if (pbv && Object.keys(pbv).length > 0) d.boundVariables = fmcpClone(pbv);
+        if (propDef.description) d.description = propDef.description;
+        var pslot = fmcpRead(propDef, 'slotSettings');
+        if (pslot && typeof pslot === 'object') d.slotSettings = fmcpClone(pslot);
+        return d;
+      }
       function extractComponentData(node, isPartOfSet) {
         var data = {
           key: node.key,
@@ -1317,16 +2909,13 @@ figma.ui.onmessage = async (msg) => {
           var propDefs = node.componentPropertyDefinitions;
           var propDefKeys = Object.keys(propDefs);
           if (propDefKeys.length > MAX_PROPERTIES) {
+            data._propertiesTruncated = true;
+            data._totalPropertyCount = propDefKeys.length;
             propDefKeys = propDefKeys.slice(0, MAX_PROPERTIES);
           }
           for (var pi = 0; pi < propDefKeys.length; pi++) {
             var propName = propDefKeys[pi];
-            var propDef = propDefs[propName];
-            data.properties.push({
-              name: propName,
-              type: propDef.type,
-              defaultValue: propDef.defaultValue
-            });
+            data.properties.push(describePropertyDef(propName, propDefs[propName]));
           }
         }
 
@@ -1347,23 +2936,28 @@ figma.ui.onmessage = async (msg) => {
             if (child.type === 'COMPONENT') {
               // Parse variant name (e.g., "Size=md, State=default")
               var variantProps = {};
-              var parts = child.name.split(',').map(function(p) { return p.trim(); });
-              parts.forEach(function(part) {
-                var kv = part.split('=');
-                if (kv.length === 2) {
-                  var key = kv[0].trim();
-                  var value = kv[1].trim();
-                  variantProps[key] = value;
-
-                  // Track all values for each axis
-                  if (!variantAxes[key]) {
-                    variantAxes[key] = [];
-                  }
-                  if (variantAxes[key].indexOf(value) === -1) {
-                    variantAxes[key].push(value);
-                  }
+              // Prefer the API's own variantProperties (name splitting breaks on values containing ',' or '=').
+              var apiVp = null;
+              try { apiVp = child.variantProperties; } catch (vpErr) { apiVp = null; }
+              function trackAxis(key, value) {
+                variantProps[key] = value;
+                // Track all values for each axis
+                if (!variantAxes[key]) {
+                  variantAxes[key] = [];
                 }
-              });
+                if (variantAxes[key].indexOf(value) === -1) {
+                  variantAxes[key].push(value);
+                }
+              }
+              if (apiVp && typeof apiVp === 'object') {
+                Object.keys(apiVp).forEach(function(k) { trackAxis(k, String(apiVp[k])); });
+              } else {
+                var parts = child.name.split(',').map(function(p) { return p.trim(); });
+                parts.forEach(function(part) {
+                  var kv = part.split('=');
+                  if (kv.length === 2) trackAxis(kv[0].trim(), kv[1].trim());
+                });
+              }
 
               variants.push({
                 key: child.key,
@@ -1378,32 +2972,45 @@ figma.ui.onmessage = async (msg) => {
           });
         }
 
-        // Convert variantAxes object to array format
+        // Convert variantAxes object to array format. The variants list is capped, but the axes are
+        // not: VARIANT property definitions carry every option, so they win over the capped child scan.
         var axes = [];
-        for (var axisName in variantAxes) {
-          if (variantAxes.hasOwnProperty(axisName)) {
-            axes.push({
-              name: axisName,
-              values: variantAxes[axisName]
-            });
+        var axesFromDefs = false;
+        var defsForAxes = node.componentPropertyDefinitions;
+        if (defsForAxes) {
+          Object.keys(defsForAxes).forEach(function(dn) {
+            var dd = defsForAxes[dn];
+            if (dd && dd.type === 'VARIANT' && Array.isArray(dd.variantOptions)) {
+              axes.push({ name: dn, values: dd.variantOptions.slice() });
+              axesFromDefs = true;
+            }
+          });
+        }
+        if (!axesFromDefs) {
+          for (var axisName in variantAxes) {
+            if (variantAxes.hasOwnProperty(axisName)) {
+              axes.push({
+                name: axisName,
+                values: variantAxes[axisName]
+              });
+            }
           }
         }
 
         var propList = [];
+        var propsTruncated = false;
+        var totalPropCount = 0;
         if (node.componentPropertyDefinitions) {
           var allPropKeys = Object.keys(node.componentPropertyDefinitions);
+          totalPropCount = allPropKeys.length;
+          propsTruncated = allPropKeys.length > MAX_PROPERTIES;
           var propKeys = allPropKeys.length <= MAX_PROPERTIES ? allPropKeys : allPropKeys.slice(0, MAX_PROPERTIES);
           propList = propKeys.map(function(propName) {
-            var propDef = node.componentPropertyDefinitions[propName];
-            return {
-              name: propName,
-              type: propDef.type,
-              defaultValue: propDef.defaultValue
-            };
+            return describePropertyDef(propName, node.componentPropertyDefinitions[propName]);
           });
         }
 
-        return {
+        var setResult = {
           key: node.key,
           nodeId: node.id,
           name: node.name,
@@ -1414,8 +3021,12 @@ figma.ui.onmessage = async (msg) => {
           defaultVariant: variants.length > 0 ? variants[0] : null,
           properties: propList,
           _totalVariantCount: totalChildCount,
-          _truncated: totalChildCount > MAX_VARIANTS
+          _truncated: totalChildCount > MAX_VARIANTS,
+          _axesComplete: axesFromDefs || totalChildCount <= MAX_VARIANTS,
+          _propertiesTruncated: propsTruncated
         };
+        if (propsTruncated) setResult._totalPropertyCount = totalPropCount;
+        return setResult;
       }
 
       // Use findAllWithCriteria (async-friendly, no sync tree walk) — works in dynamic-page
@@ -1441,13 +3052,13 @@ figma.ui.onmessage = async (msg) => {
       if (currentPageOnly) {
         var page = figma.currentPage;
         if (page) {
-          await (page.loadAsync && page.loadAsync());
+          await (page.loadAsync && fmcpReadBudget(page.loadAsync(), FMCP_READ_BUDGETS.loadPage, 'page.loadAsync'));
           var nodes = page.findAllWithCriteria ? page.findAllWithCriteria({ types: ['COMPONENT', 'COMPONENT_SET'] }) : [];
           await processNodeList(nodes);
         }
       } else {
         console.log('🌉 [F-MCP ATezer Bridge] Loading all pages...');
-        await figma.loadAllPagesAsync();
+        await fmcpReadBudget(figma.loadAllPagesAsync(), FMCP_READ_BUDGETS.loadAllPages, 'loadAllPagesAsync', fmcpStampDeadline(msg));
         console.log('🌉 [F-MCP ATezer Bridge] All pages loaded, searching for components...');
         var pages = figma.root.children;
         for (var p = 0; p < pages.length && !hitLimit; p++) {
@@ -1510,15 +3121,17 @@ figma.ui.onmessage = async (msg) => {
 
       if (assetTypes.indexOf('variables') >= 0 && figma.teamLibrary && typeof figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync === 'function') {
         try {
-          var cols = await figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync();
+          var cols = await fmcpReadBudget(figma.teamLibrary.getAvailableLibraryVariableCollectionsAsync(), FMCP_READ_BUDGETS.teamLibrary, 'teamLibrary.getAvailableLibraryVariableCollectionsAsync');
+          var varsTruncated = false;
           for (var ci = 0; ci < cols.length && out.variables.length < limit; ci++) {
             var col = cols[ci];
             out.librariesScanned.push({ kind: 'variableCollection', name: col.name || '', key: col.key || '' });
-            var libVars = await figma.teamLibrary.getVariablesInLibraryCollectionAsync(col.key);
-            for (var vi = 0; vi < libVars.length && out.variables.length < limit; vi++) {
+            var libVars = await fmcpReadBudget(figma.teamLibrary.getVariablesInLibraryCollectionAsync(col.key), FMCP_READ_BUDGETS.teamLibrary, 'teamLibrary.getVariablesInLibraryCollectionAsync');
+            for (var vi = 0; vi < libVars.length; vi++) {
               var lv = libVars[vi];
               var nm = (lv.name || '').toLowerCase();
               if (!q || nm.indexOf(q) >= 0) {
+                if (out.variables.length >= limit) { varsTruncated = true; break; }
                 out.variables.push({
                   name: lv.name,
                   key: lv.key,
@@ -1531,6 +3144,15 @@ figma.ui.onmessage = async (msg) => {
           }
         } catch (ve) {
           out.variableLibraryError = ve && ve.message ? ve.message : String(ve);
+        }
+        // Additive honesty fields: the 80-result cap is ours, not Figma's.
+        if (out.variables.length >= limit) {
+          var unscannedCols = (typeof cols !== 'undefined' && cols ? cols.length : 0) - out.librariesScanned.length;
+          if (varsTruncated || unscannedCols > 0) {
+            out.variablesTruncated = true;
+            out.variablesLimit = limit;
+            if (unscannedCols > 0) out.unscannedVariableCollections = unscannedCols;
+          }
         }
       } else if (assetTypes.indexOf('variables') >= 0) {
         out.notes.push('Library variables skipped: teamLibrary API unavailable or permission missing (manifest permissions: teamlibrary).');
@@ -1566,6 +3188,8 @@ figma.ui.onmessage = async (msg) => {
         // The Figma Plugin API does not expose a list-library-components endpoint,
         // so we walk existing instances in the file and collect their library keys.
         // This finds Ana-DS/DS components that have been used at least once in the file.
+        var skippedInstances = 0;
+        var libraryComponentsTruncated = false;
         async function extractFromInstance(inst) {
           if (libraryComponents.length >= limit) return;
           try {
@@ -1598,7 +3222,8 @@ figma.ui.onmessage = async (msg) => {
               sampleVariantName: isSet ? mc.name : null
             });
           } catch (e) {
-            // Some library components may not be importable — skip silently
+            // Some library components may not be importable — counted, not silent
+            skippedInstances++;
           }
         }
 
@@ -1627,7 +3252,8 @@ figma.ui.onmessage = async (msg) => {
         async function scanInstancesOnPage(page) {
           if (!page || !page.findAllWithCriteria) return;
           var instances = page.findAllWithCriteria({ types: ['INSTANCE'] }) || [];
-          for (var i = 0; i < instances.length && libraryComponents.length < limit; i++) {
+          for (var i = 0; i < instances.length; i++) {
+            if (libraryComponents.length >= limit) { libraryComponentsTruncated = true; break; } // instances left unscanned
             await extractFromInstance(instances[i]);
           }
         }
@@ -1642,7 +3268,7 @@ figma.ui.onmessage = async (msg) => {
             await scanInstancesOnPage(page);
           }
         } else {
-          await figma.loadAllPagesAsync();
+          await fmcpReadBudget(figma.loadAllPagesAsync(), FMCP_READ_BUDGETS.loadAllPages, 'loadAllPagesAsync', fmcpStampDeadline(msg));
           var pages = figma.root.children;
           for (var p = 0; p < pages.length && !hitLimit; p++) {
             var pg = pages[p];
@@ -1658,6 +3284,8 @@ figma.ui.onmessage = async (msg) => {
         out.libraryComponents = libraryComponents;  // v1.8.0+
         out.truncatedByLimit = hitLimit;
         out.currentPageOnly = currentPageOnly;
+        if (skippedInstances > 0) out.skippedInstances = skippedInstances;
+        if (libraryComponentsTruncated) out.libraryComponentsTruncated = true;
         if (libraryComponents.length > 0) {
           out.notes.push('libraryComponents: discovered ' + libraryComponents.length + ' remote library component(s) via existing instance scan. Use these keys with figma_instantiate_component.');
         } else if (assetTypes.indexOf('components') >= 0) {
@@ -1719,7 +3347,7 @@ figma.ui.onmessage = async (msg) => {
 
       if (ids.length > 0) {
         for (var ii = 0; ii < ids.length && nodes.length < maxNodes; ii++) {
-          var node = await figma.getNodeByIdAsync(ids[ii]);
+          var node = await fmcpNodeById(ids[ii]);
           await pushNodeEntry(node);
         }
       } else if (scanPage) {
@@ -1759,16 +3387,19 @@ figma.ui.onmessage = async (msg) => {
   // INSTANTIATE_COMPONENT - Create a component instance with overrides
   // ============================================================================
   else if (msg.type === 'INSTANTIATE_COMPONENT') {
+    var component = null;
+    var instance = null;
+    var instSkipped = [];
+    var instAmbiguous = [];
+    var instVariantFallback = false;
+    var instParentMissing = false;
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Instantiating component:', msg.componentKey || msg.nodeId);
-
-      var component = null;
-      var instance = null;
 
       // Try published library first (by key), then fall back to local component (by nodeId)
       if (msg.componentKey) {
         try {
-          component = await figma.importComponentByKeyAsync(msg.componentKey);
+          component = await fmcpReadBudget(figma.importComponentByKeyAsync(msg.componentKey), FMCP_READ_BUDGETS.importByKey, 'importComponentByKeyAsync');
         } catch (importError) {
           console.log('🌉 [F-MCP ATezer Bridge] Not a published component, trying local...');
         }
@@ -1776,7 +3407,7 @@ figma.ui.onmessage = async (msg) => {
 
       // Fall back to local component by nodeId
       if (!component && msg.nodeId) {
-        var node = await figma.getNodeByIdAsync(msg.nodeId);
+        var node = await fmcpNodeById(msg.nodeId);
         if (node) {
           if (node.type === 'COMPONENT') {
             component = node;
@@ -1831,6 +3462,7 @@ figma.ui.onmessage = async (msg) => {
             // Default to first variant if no match
             if (!component && node.children && node.children.length > 0) {
               component = node.children[0];
+              if (msg.variant && Object.keys(msg.variant).length > 0) instVariantFallback = true;
               console.log('🌉 [F-MCP ATezer Bridge] Using default variant:', component.name);
             }
           }
@@ -1872,14 +3504,32 @@ figma.ui.onmessage = async (msg) => {
         instance.resize(msg.size.width, msg.size.height);
       }
 
-      // Apply property overrides
+      // Apply property overrides (same '#suffix' name matching as SET_INSTANCE_PROPERTIES)
       if (msg.overrides) {
+        var instProps = {};
+        try { instProps = instance.componentProperties || {}; } catch (cpError) { instProps = {}; }
+        var instPropKeys = Object.keys(instProps);
         for (var propName in msg.overrides) {
           if (msg.overrides.hasOwnProperty(propName)) {
+            var instResolved = fmcpResolveInstanceProp(instProps, propName);
+            var instKey = instResolved.key;
+            // componentProperties unreadable/empty: keep the old behaviour (try the raw name)
+            if (instKey === null && instPropKeys.length === 0) instKey = propName;
+            if (instKey === null) {
+              console.warn('🌉 [F-MCP ATezer Bridge] Property not found:', propName, '- Available:', instPropKeys.join(', '));
+              instSkipped.push({ kind: 'override', name: propName, reason: 'property not found', available: instPropKeys });
+              continue;
+            }
+            if (instResolved.matches.length > 1) {
+              instAmbiguous.push({ name: propName, used: instKey, matches: instResolved.matches });
+            }
             try {
-              instance.setProperties({ [propName]: msg.overrides[propName] });
+              var instOverride = {};
+              instOverride[instKey] = msg.overrides[propName];
+              instance.setProperties(instOverride);
             } catch (propError) {
               console.warn('🌉 [F-MCP ATezer Bridge] Could not set property ' + propName + ':', propError.message);
+              instSkipped.push({ kind: 'override', name: propName, key: instKey, reason: 'setProperties failed: ' + (propError && propError.message ? propError.message : String(propError)) });
             }
           }
         }
@@ -1889,44 +3539,65 @@ figma.ui.onmessage = async (msg) => {
       if (msg.variant) {
         try {
           instance.setProperties(msg.variant);
+          instVariantFallback = false; // the requested variant was applied after all
         } catch (variantError) {
           console.warn('🌉 [F-MCP ATezer Bridge] Could not set variant:', variantError.message);
+          instSkipped.push({ kind: 'variant', name: 'variant', reason: 'setProperties failed: ' + (variantError && variantError.message ? variantError.message : String(variantError)) });
         }
       }
 
       // Append to parent if specified
       if (msg.parentId) {
-        var parent = await figma.getNodeByIdAsync(msg.parentId);
+        var parent = await fmcpNodeById(msg.parentId);
         if (parent && 'appendChild' in parent) {
           parent.appendChild(instance);
+        } else {
+          instParentMissing = true;
+          console.warn('🌉 [F-MCP ATezer Bridge] Parent not found or cannot hold children, instance left on current page root:', msg.parentId);
         }
       }
 
       console.log('🌉 [F-MCP ATezer Bridge] Component instantiated:', instance.id);
 
+      var instResult = {
+        id: instance.id,
+        name: instance.name,
+        x: instance.x,
+        y: instance.y,
+        width: instance.width,
+        height: instance.height
+      };
+      // Honest results: additive optional fields; success semantics unchanged
+      if (instSkipped.length > 0) instResult.skipped = instSkipped;
+      if (instAmbiguous.length > 0) instResult.ambiguous = instAmbiguous;
+      if (instVariantFallback) instResult.variantFallback = true;
+      if (instParentMissing) instResult.parentMissing = true;
+
       figma.ui.postMessage({
         type: 'INSTANTIATE_COMPONENT_RESULT',
         requestId: msg.requestId,
         success: true,
-        instance: {
-          id: instance.id,
-          name: instance.name,
-          x: instance.x,
-          y: instance.y,
-          width: instance.width,
-          height: instance.height
-        }
+        instance: instResult
       });
 
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Instantiate component error:', errorMsg);
-      figma.ui.postMessage({
+      // Do not leave an orphan instance on the canvas when a later step failed
+      var instOrphanRemoved = false;
+      if (instance) {
+        try { instance.remove(); instOrphanRemoved = true; } catch (rmError) {
+          console.warn('🌉 [F-MCP ATezer Bridge] Could not remove orphan instance:', rmError && rmError.message ? rmError.message : String(rmError));
+        }
+      }
+      var instErrResp = {
         type: 'INSTANTIATE_COMPONENT_RESULT',
         requestId: msg.requestId,
         success: false,
         error: errorMsg
-      });
+      };
+      if (instOrphanRemoved) instErrResp.orphanRemoved = true;
+      figma.ui.postMessage(instErrResp);
     }
   }
 
@@ -1937,7 +3608,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Setting description on node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -1981,7 +3652,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Adding component property:', msg.propertyName, 'type:', msg.propertyType);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2032,7 +3703,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Editing component property:', msg.propertyName);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2071,7 +3742,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Deleting component property:', msg.propertyName);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2109,7 +3780,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Resizing node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2152,7 +3823,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Moving node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2192,7 +3863,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Setting fills on node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2245,7 +3916,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Setting strokes on node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2301,7 +3972,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Setting opacity on node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2340,7 +4011,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Setting corner radius on node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2379,7 +4050,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Cloning node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -2424,7 +4095,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP] Clone screen to device:', msg.sourceNodeId, '→', msg.targetDeviceName);
 
-      var sourceNode = await figma.getNodeByIdAsync(msg.sourceNodeId);
+      var sourceNode = await fmcpNodeById(msg.sourceNodeId);
       if (!sourceNode) throw new Error('Source node not found: ' + msg.sourceNodeId);
       if (!('clone' in sourceNode)) {
         throw new Error('Source node type ' + sourceNode.type + ' does not support cloning');
@@ -2454,7 +4125,7 @@ figma.ui.onmessage = async (msg) => {
 
       // Reparent if requested
       if (msg.targetParentId) {
-        var targetParent = await figma.getNodeByIdAsync(msg.targetParentId);
+        var targetParent = await fmcpNodeById(msg.targetParentId);
         if (targetParent && 'appendChild' in targetParent) {
           targetParent.appendChild(clonedNode);
         } else {
@@ -2609,7 +4280,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP] Validate screen:', msg.nodeId);
 
-      var rootNode = await figma.getNodeByIdAsync(msg.nodeId);
+      var rootNode = await fmcpNodeById(msg.nodeId);
       if (!rootNode) throw new Error('Node not found: ' + msg.nodeId);
 
       // v1.8.2 OPTIMIZATION: Two-pass validation to avoid serial await on getMainComponentAsync
@@ -2645,9 +4316,23 @@ figma.ui.onmessage = async (msg) => {
         textColorsBound: 0,
         strokesTotal: 0,
         strokesBound: 0,
+        // additive: style-sourced / typography-variable / non-solid / effect accounting
+        styledFills: 0,
+        styledStrokes: 0,
+        nonSolidPaints: {},
+        textsWithTypographyVariables: 0,
+        textsMixedStyle: 0,
+        effectsTotal: 0,
+        effectsBound: 0,
+        effectsStyled: 0,
       };
       var violations = [];
+      var violationsTotal = 0;
       var maxViolations = 20; // cap to keep response small
+      function addViolation(v) {
+        violationsTotal++;
+        if (violations.length < maxViolations) violations.push(v);
+      }
       var instanceNodesList = []; // v1.8.2: collect for batch resolve
 
       // v1.9.4: detailed mode samples (capped small)
@@ -2668,28 +4353,17 @@ figma.ui.onmessage = async (msg) => {
         // Instance check — DEFER async resolve to Pass 2
         if (node.type === 'INSTANCE') {
           metrics.instanceNodes++;
-          // Try sync mainComponent first (works in most cases, free)
-          try {
-            var syncMc = node.mainComponent;
-            if (syncMc) {
-              var syncIsRemote = syncMc.remote || (syncMc.parent && syncMc.parent.remote);
-              if (syncIsRemote) metrics.libraryInstanceNodes++;
-            } else {
-              // Defer to Pass 2 if sync access unavailable
-              instanceNodesList.push(node);
-            }
-          } catch (e) {
-            instanceNodesList.push(node);
-          }
+          // dynamic-page: only getMainComponentAsync is allowed (resolved in Pass 2)
+          instanceNodesList.push(node);
         }
 
         // Frame auto-layout check
-        if (node.type === 'FRAME' || node.type === 'COMPONENT' || node.type === 'COMPONENT_SET' || node.type === 'INSTANCE') {
+        if (node.type === 'FRAME' || node.type === 'COMPONENT' || node.type === 'COMPONENT_SET' || node.type === 'INSTANCE' || node.type === 'SLOT') {
           metrics.frameNodes++;
           if ('layoutMode' in node && node.layoutMode && node.layoutMode !== 'NONE') {
             metrics.autoLayoutFrames++;
-          } else if ((node.type === 'FRAME' || node.type === 'COMPONENT') && violations.length < maxViolations) {
-            violations.push({
+          } else if (node.type === 'FRAME' || node.type === 'COMPONENT' || node.type === 'SLOT') {
+            addViolation({
               nodeId: node.id,
               nodeName: node.name,
               category: 'NO_AUTO_LAYOUT',
@@ -2708,18 +4382,26 @@ figma.ui.onmessage = async (msg) => {
               hasBindings = true;
             }
           } catch (e) { /* skip */ }
+          // Style-sourced bindings count as bound for the score (same as the violations list / coverage).
+          var styleBound = false;
+          try {
+            if (fmcpHasStyleId(node, 'fillStyleId') || fmcpHasStyleId(node, 'strokeStyleId') || fmcpHasStyleId(node, 'effectStyleId')) {
+              styleBound = true;
+            } else if (node.type === 'TEXT') {
+              var tsrc = fmcpTextTypographySource(node);
+              if (tsrc === 'style' || tsrc === 'mixed-styled' || tsrc === 'variables') styleBound = true;
+            }
+          } catch (e) { /* skip */ }
+          if (hasBindings || styleBound) metrics.nodesWithBindings++;
           if (hasBindings) {
-            metrics.nodesWithBindings++;
-          } else if (node.type !== 'INSTANCE' && violations.length < maxViolations) {
-            // Skip instances — their bindings come from the main component
-            var hasFills = false;
-            try {
-              if (Array.isArray(node.fills) && node.fills.length > 0 && node.fills[0].type !== 'IMAGE') {
-                hasFills = true;
-              }
-            } catch (e) { /* skip */ }
-            if (hasFills) {
-              violations.push({
+            // variable-bound: no hardcoded-fill violation here
+          } else if (node.type !== 'INSTANCE') {
+            // Skip instances — their bindings come from the main component.
+            // A style-sourced fill or a non-SOLID paint (gradient, image, video, pattern, shader)
+            // is not "hardcoded": only a visible SOLID paint with neither variable nor style is.
+            var hfc = fmcpClassifyPaints(node, 'fills', true);
+            if (hfc.solidUnbound > 0) {
+              addViolation({
                 nodeId: node.id,
                 nodeName: node.name,
                 category: 'HARDCODED_FILL',
@@ -2733,37 +4415,34 @@ figma.ui.onmessage = async (msg) => {
         // v1.9.4: Granular bind coverage — fills/strokes/paddings/radius/itemSpacing/text
         // Separate from stylableNodes/nodesWithBindings (which is coarse grained).
         try {
-          if (Array.isArray(node.fills) && node.type !== 'INSTANCE') {
-            for (var fi = 0; fi < node.fills.length; fi++) {
-              var fl = node.fills[fi];
-              if (fl && fl.visible !== false && fl.type === 'SOLID') {
-                var fbv = node.boundVariables && node.boundVariables.fills;
-                var fillBound = !!(fbv && (Array.isArray(fbv) ? fbv[fi] : true));
-                if (fillBound) metrics.boundFills++;
-                else {
-                  metrics.unboundSolidFills++;
-                  if (detailed && hardcodedHexSamples.length < maxSamples) {
-                    var c = fl.color;
-                    var hex = '#' + [c.r, c.g, c.b].map(function (v) { return Math.round(v * 255).toString(16).padStart(2, '0'); }).join('');
-                    hardcodedHexSamples.push({ node: node.name, type: node.type, hex: hex });
-                  }
-                }
+          if (node.type !== 'INSTANCE') {
+            var gfc = fmcpClassifyPaints(node, 'fills', true);
+            metrics.boundFills += gfc.solidBound + gfc.solidStyled;
+            metrics.styledFills += gfc.solidStyled;
+            metrics.unboundSolidFills += gfc.solidUnbound;
+            for (var nsk in gfc.nonSolid) {
+              if (Object.prototype.hasOwnProperty.call(gfc.nonSolid, nsk)) metrics.nonSolidPaints[nsk] = (metrics.nonSolidPaints[nsk] || 0) + gfc.nonSolid[nsk];
+            }
+            if (detailed && hardcodedHexSamples.length < maxSamples) {
+              for (var ui = 0; ui < gfc.unboundIndexes.length && hardcodedHexSamples.length < maxSamples; ui++) {
+                var c = node.fills[gfc.unboundIndexes[ui]].color;
+                var hex = '#' + [c.r, c.g, c.b].map(function (v) { return Math.round(v * 255).toString(16).padStart(2, '0'); }).join('');
+                hardcodedHexSamples.push({ node: node.name, type: node.type, hex: hex });
               }
             }
-          }
-          if (Array.isArray(node.strokes) && node.type !== 'INSTANCE') {
-            for (var si = 0; si < node.strokes.length; si++) {
-              var st = node.strokes[si];
-              if (st && st.type === 'SOLID') {
-                metrics.strokesTotal++;
-                var sbv = node.boundVariables && node.boundVariables.strokes;
-                if (sbv && (Array.isArray(sbv) ? sbv[si] : true)) metrics.strokesBound++;
-              }
-            }
+            var gsc = fmcpClassifyPaints(node, 'strokes', false);
+            var strokeSolids = gsc.solidBound + gsc.solidStyled + gsc.solidUnbound;
+            metrics.strokesTotal += strokeSolids;
+            metrics.strokesBound += gsc.solidBound + gsc.solidStyled;
+            metrics.styledStrokes += gsc.solidStyled;
+            var gec = fmcpClassifyEffects(node);
+            metrics.effectsTotal += gec.total;
+            metrics.effectsBound += gec.bound;
+            metrics.effectsStyled += gec.styled;
           }
         } catch (e) { /* skip */ }
 
-        if (node.type === 'FRAME' || node.type === 'COMPONENT' || node.type === 'INSTANCE') {
+        if (node.type === 'FRAME' || node.type === 'COMPONENT' || node.type === 'INSTANCE' || node.type === 'SLOT') {
           try {
             var padProps = ['paddingTop', 'paddingBottom', 'paddingLeft', 'paddingRight'];
             for (var pi = 0; pi < padProps.length; pi++) {
@@ -2799,22 +4478,31 @@ figma.ui.onmessage = async (msg) => {
         if (node.type === 'TEXT') {
           try {
             metrics.textsTotal++;
-            if (node.textStyleId && typeof node.textStyleId === 'string' && node.textStyleId !== '') {
+            // Typography source: text style, per-range styles, or typography variables all count as tokenized.
+            var typoSrc = fmcpTextTypographySource(node);
+            if (typoSrc === 'style' || typoSrc === 'mixed-styled') {
               metrics.textsWithStyle++;
+              if (typoSrc === 'mixed-styled') metrics.textsMixedStyle++;
+            } else if (typoSrc === 'variables') {
+              metrics.textsWithStyle++;
+              metrics.textsWithTypographyVariables++;
+            } else if (typoSrc === 'mixed') {
+              // ranges not resolvable: neither confirmed styled nor confirmed hardcoded
+              metrics.textsMixedStyle++;
             } else {
               metrics.textsHardcodedFontSize++;
               if (detailed && hardcodedFontSizeSamples.length < maxSamples) {
                 hardcodedFontSizeSamples.push({
                   text: String(node.characters || '').slice(0, 40),
-                  fontSize: node.fontSize,
-                  fontName: node.fontName,
+                  fontSize: fmcpIsMixed(node.fontSize) ? 'mixed' : node.fontSize,
+                  fontName: fmcpIsMixed(node.fontName) ? 'mixed' : node.fontName,
                 });
               }
             }
-            if (Array.isArray(node.fills) && node.fills.length > 0) {
+            var tcs = fmcpTextColorState(node);
+            if (tcs === 'bound' || tcs === 'unbound') {
               metrics.textColorsTotal++;
-              var tbv = node.boundVariables && node.boundVariables.fills;
-              if (tbv && (Array.isArray(tbv) ? tbv[0] : true)) metrics.textColorsBound++;
+              if (tcs === 'bound') metrics.textColorsBound++;
             }
           } catch (e) { /* skip */ }
         }
@@ -2895,14 +4583,35 @@ figma.ui.onmessage = async (msg) => {
         textColor: { bound: metrics.textColorsBound, total: metrics.textColorsTotal, pct: pct(metrics.textColorsBound, metrics.textColorsTotal) },
         strokes: { bound: metrics.strokesBound, total: metrics.strokesTotal, pct: pct(metrics.strokesBound, metrics.strokesTotal) },
       };
+      // Additive accounting: style-sourced bindings, typography variables, non-solid paints, effects.
+      coverage.fills.viaStyle = metrics.styledFills;
+      coverage.strokes.viaStyle = metrics.styledStrokes;
+      coverage.textStyle.viaTypographyVariables = metrics.textsWithTypographyVariables;
+      coverage.textStyle.mixed = metrics.textsMixedStyle;
+      coverage.effects = { bound: metrics.effectsBound, viaStyle: metrics.effectsStyled, unbound: metrics.effectsTotal - metrics.effectsBound - metrics.effectsStyled, total: metrics.effectsTotal };
+      if (Object.keys(metrics.nonSolidPaints).length > 0) coverage.nonSolidPaints = metrics.nonSolidPaints; // gradients/images/...: not judged as hardcoded
 
       // v1.9.4: overflow check (root level auto-layout containers)
       var overflow = null;
+      var overflowSkippedReason = null;
       try {
-        if (rootNode.layoutMode === 'VERTICAL' && rootNode.children) {
+        // Only in-flow children count: hidden and ABSOLUTE-positioned children do not take
+        // part in auto layout, and a WRAP row/column lays out in several lines (no single sum).
+        var flowChildren = [];
+        if (rootNode.children) {
+          for (var fci = 0; fci < rootNode.children.length; fci++) {
+            var fch = rootNode.children[fci];
+            if (fch.visible === false) continue;
+            if (fch.layoutPositioning === 'ABSOLUTE') continue;
+            flowChildren.push(fch);
+          }
+        }
+        if (rootNode.layoutWrap === 'WRAP' && (rootNode.layoutMode === 'VERTICAL' || rootNode.layoutMode === 'HORIZONTAL')) {
+          overflowSkippedReason = 'WRAP';
+        } else if (rootNode.layoutMode === 'VERTICAL' && rootNode.children) {
           var contentH = 0;
-          for (var chi = 0; chi < rootNode.children.length; chi++) contentH += (rootNode.children[chi].height || 0);
-          if (rootNode.itemSpacing) contentH += rootNode.itemSpacing * Math.max(0, rootNode.children.length - 1);
+          for (var chi = 0; chi < flowChildren.length; chi++) contentH += (flowChildren[chi].height || 0);
+          if (rootNode.itemSpacing) contentH += rootNode.itemSpacing * Math.max(0, flowChildren.length - 1);
           contentH += (rootNode.paddingTop || 0) + (rootNode.paddingBottom || 0);
           overflow = {
             axis: 'VERTICAL',
@@ -2913,8 +4622,8 @@ figma.ui.onmessage = async (msg) => {
           };
         } else if (rootNode.layoutMode === 'HORIZONTAL' && rootNode.children) {
           var contentW = 0;
-          for (var cwi = 0; cwi < rootNode.children.length; cwi++) contentW += (rootNode.children[cwi].width || 0);
-          if (rootNode.itemSpacing) contentW += rootNode.itemSpacing * Math.max(0, rootNode.children.length - 1);
+          for (var cwi = 0; cwi < flowChildren.length; cwi++) contentW += (flowChildren[cwi].width || 0);
+          if (rootNode.itemSpacing) contentW += rootNode.itemSpacing * Math.max(0, flowChildren.length - 1);
           contentW += (rootNode.paddingLeft || 0) + (rootNode.paddingRight || 0);
           overflow = {
             axis: 'HORIZONTAL',
@@ -2923,6 +4632,8 @@ figma.ui.onmessage = async (msg) => {
             overflowPx: Math.round(contentW - (rootNode.width || 0)),
             clipsContent: !!rootNode.clipsContent,
           };
+        } else if (rootNode.layoutMode === 'GRID') {
+          overflowSkippedReason = 'GRID';
         }
       } catch (e) { overflow = null; }
 
@@ -2952,6 +4663,14 @@ figma.ui.onmessage = async (msg) => {
         totalNodesWalked: visited,
         recommendation: recommendation,
       };
+      // Additive honesty fields: real violation count, node-walk cap, sample caps, skipped overflow.
+      response.violationsTotal = violationsTotal;
+      if (walkStack.length > 0) {
+        response.capped = true;
+        response.nodesNotWalked = walkStack.length; // lower bound: queued nodes never visited
+        response.maxNodesWalked = maxVisit;
+      }
+      if (overflowSkippedReason) response.overflowSkippedReason = overflowSkippedReason;
 
       // v1.9.4: detailed mode — hardcoded samples + primitive fallbacks
       if (detailed) {
@@ -2960,6 +4679,9 @@ figma.ui.onmessage = async (msg) => {
           hardcodedFontSize: hardcodedFontSizeSamples,
           primitiveFrames: primitiveFallbacks,
         };
+        if (hardcodedHexSamples.length >= maxSamples || hardcodedFontSizeSamples.length >= maxSamples || primitiveFallbacks.length >= maxSamples) {
+          response.samplesCapped = { limit: maxSamples, hardcodedHex: hardcodedHexSamples.length >= maxSamples, hardcodedFontSize: hardcodedFontSizeSamples.length >= maxSamples, primitiveFrames: primitiveFallbacks.length >= maxSamples };
+        }
       }
 
       figma.ui.postMessage(response);
@@ -3187,7 +4909,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Deleting node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -3224,7 +4946,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Renaming node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -3260,7 +4982,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Setting text content on node:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -3269,8 +4991,31 @@ figma.ui.onmessage = async (msg) => {
         throw new Error('Node must be a TEXT node. Got: ' + node.type);
       }
 
-      // Load the font first
-      await figma.loadFontAsync(node.fontName);
+      // Load every font the text uses before editing: with mixed fonts node.fontName is
+      // figma.mixed and loadFontAsync(figma.mixed) throws, so collect the per-range fonts.
+      var fontsToLoad = [];
+      var textLen = typeof node.characters === 'string' ? node.characters.length : 0;
+      if (fmcpIsMixed(node.fontName)) {
+        if (textLen > 0 && typeof node.getRangeAllFontNames === 'function') {
+          fontsToLoad = node.getRangeAllFontNames(0, textLen);
+        }
+      } else if (node.fontName) {
+        fontsToLoad = [node.fontName];
+      }
+      var missingFonts = [];
+      for (var fli = 0; fli < fontsToLoad.length; fli++) {
+        try {
+          await figma.loadFontAsync(fontsToLoad[fli]);
+        } catch (fontErr) {
+          missingFonts.push({ family: fontsToLoad[fli].family, style: fontsToLoad[fli].style });
+        }
+      }
+      if (missingFonts.length > 0) {
+        var missingErr = new Error('Cannot edit text: font(s) could not be loaded (missing or unavailable): ' +
+          missingFonts.map(function (f) { return f.family + ' ' + f.style; }).join(', '));
+        missingErr.missingFonts = missingFonts;
+        throw missingErr;
+      }
 
       node.characters = msg.text;
 
@@ -3285,18 +5030,20 @@ figma.ui.onmessage = async (msg) => {
         type: 'SET_TEXT_CONTENT_RESULT',
         requestId: msg.requestId,
         success: true,
-        node: { id: node.id, name: node.name, characters: node.characters }
+        node: { id: node.id, name: node.name, characters: node.characters, fontsLoaded: fontsToLoad.length }
       });
 
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Set text content error:', errorMsg);
-      figma.ui.postMessage({
+      var textErrResult = {
         type: 'SET_TEXT_CONTENT_RESULT',
         requestId: msg.requestId,
         success: false,
         error: errorMsg
-      });
+      };
+      if (error && error.missingFonts) textErrResult.missingFonts = error.missingFonts;
+      figma.ui.postMessage(textErrResult);
     }
   }
 
@@ -3307,7 +5054,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Creating child node of type:', msg.nodeType);
 
-      var parent = await figma.getNodeByIdAsync(msg.parentId);
+      var parent = await fmcpNodeById(msg.parentId);
       if (!parent) {
         throw new Error('Parent node not found: ' + msg.parentId);
       }
@@ -3418,7 +5165,7 @@ figma.ui.onmessage = async (msg) => {
     try {
       console.log('🌉 [F-MCP ATezer Bridge v1.9.5] Capturing screenshot for node:', msg.nodeId, 'returnMode:', msg.returnMode);
 
-      var node = msg.nodeId ? await figma.getNodeByIdAsync(msg.nodeId) : figma.currentPage;
+      var node = msg.nodeId ? await fmcpNodeById(msg.nodeId) : figma.currentPage;
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -3469,7 +5216,7 @@ figma.ui.onmessage = async (msg) => {
           var child = children[ri];
           if (!('exportAsync' in child)) continue;
           try {
-            var cbytes = await child.exportAsync(buildExportSettings());
+            var cbytes = await fmcpReadBudget(child.exportAsync(buildExportSettings()), FMCP_READ_BUDGETS.exportImage, 'exportAsync');
             var cbase64 = figma.base64Encode(cbytes);
             regions.push({
               name: child.name,
@@ -3529,7 +5276,7 @@ figma.ui.onmessage = async (msg) => {
         throw new Error('Node type ' + node.type + ' does not support export');
       }
 
-      var bytes = await node.exportAsync(buildExportSettings());
+      var bytes = await fmcpReadBudget(node.exportAsync(buildExportSettings()), FMCP_READ_BUDGETS.exportImage, 'exportAsync');
       var base64 = figma.base64Encode(bytes);
       var bounds = ('absoluteBoundingBox' in node) ? node.absoluteBoundingBox : null;
 
@@ -3584,7 +5331,8 @@ figma.ui.onmessage = async (msg) => {
 
       // SVG-specific options
       var svgOptions = {};
-      if (format === 'SVG') {
+      var isSvgString = format === 'SVG_STRING';
+      if (format === 'SVG' || isSvgString) {
         svgOptions = {
           svgOutlineText: msg.svgOutlineText !== false,
           svgIdAttribute: !!msg.svgIncludeId,
@@ -3595,16 +5343,27 @@ figma.ui.onmessage = async (msg) => {
       var exportPromises = nodeIds.map(function(nodeId) {
         return (async function() {
           try {
-            var node = await figma.getNodeByIdAsync(nodeId);
+            var node = await fmcpNodeById(nodeId);
             if (!node) return { nodeId: nodeId, error: 'Node not found' };
             if (!('exportAsync' in node)) return { nodeId: nodeId, name: node.name, error: 'Node type ' + node.type + ' does not support export' };
 
             var settings = { format: format, constraint: { type: 'SCALE', value: scale } };
-            if (format === 'SVG') {
+            if (format === 'SVG' || isSvgString) {
               settings = Object.assign({}, settings, svgOptions);
             }
 
-            var bytes = await node.exportAsync(settings);
+            var bytes = await fmcpReadBudget(node.exportAsync(settings), FMCP_READ_BUDGETS.exportImage, 'exportAsync');
+            if (isSvgString || typeof bytes === 'string') {
+              // SVG_STRING resolves to TEXT, not bytes: return it as text (never through the base64 encoder).
+              var svgText = String(bytes);
+              return {
+                nodeId: node.id,
+                name: node.name,
+                format: format,
+                svg: svgText,
+                byteLength: fmcpReadUtf8Length(svgText)
+              };
+            }
             var base64 = figma.base64Encode(bytes);
 
             return {
@@ -3622,6 +5381,15 @@ figma.ui.onmessage = async (msg) => {
 
       var results = await Promise.all(exportPromises);
 
+      var exportedBytes = 0;
+      for (var xr = 0; xr < results.length; xr++) {
+        if (results[xr] && typeof results[xr].base64 === 'string') exportedBytes += results[xr].base64.length;
+        if (results[xr] && typeof results[xr].svg === 'string') exportedBytes += results[xr].svg.length;
+      }
+      if (exportedBytes > FMCP_READ_MAX_TRANSFER) {
+        throw fmcpReadFail('Batch export is ' + exportedBytes + ' bytes, over the ' + FMCP_READ_MAX_TRANSFER + ' byte transfer limit. Not returned.', { tooLarge: true, sizeBytes: exportedBytes, limitBytes: FMCP_READ_MAX_TRANSFER });
+      }
+
       figma.ui.postMessage({
         type: 'BATCH_EXPORT_NODES_RESULT',
         requestId: msg.requestId,
@@ -3631,12 +5399,18 @@ figma.ui.onmessage = async (msg) => {
 
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
-      figma.ui.postMessage({
+      var batchFail = {
         type: 'BATCH_EXPORT_NODES_RESULT',
         requestId: msg.requestId,
         success: false,
         error: errorMsg
-      });
+      };
+      if (error && error.fmcpExtra && typeof error.fmcpExtra === 'object') {
+        for (var bk in error.fmcpExtra) {
+          if (Object.prototype.hasOwnProperty.call(error.fmcpExtra, bk) && bk !== 'type' && bk !== 'requestId' && bk !== 'success' && bk !== 'error') batchFail[bk] = error.fmcpExtra[bk];
+        }
+      }
+      figma.ui.postMessage(batchFail);
     }
   }
 
@@ -3645,10 +5419,12 @@ figma.ui.onmessage = async (msg) => {
   // Uses instance.setProperties() to update TEXT, BOOLEAN, INSTANCE_SWAP, VARIANT
   // ============================================================================
   else if (msg.type === 'SET_INSTANCE_PROPERTIES') {
+    var sipSkipped = [];
+    var sipAmbiguous = [];
     try {
       console.log('🌉 [F-MCP ATezer Bridge] Setting instance properties on:', msg.nodeId);
 
-      var node = await figma.getNodeByIdAsync(msg.nodeId);
+      var node = await fmcpNodeById(msg.nodeId);
       if (!node) {
         throw new Error('Node not found: ' + msg.nodeId);
       }
@@ -3669,27 +5445,18 @@ figma.ui.onmessage = async (msg) => {
 
       for (var propName in propUpdates) {
         var newValue = propUpdates[propName];
+        var resolvedProp = fmcpResolveInstanceProp(currentProps, propName);
 
-        // Check if this exact property name exists
-        if (currentProps[propName] !== undefined) {
-          propsToSet[propName] = newValue;
-          console.log('🌉 [F-MCP ATezer Bridge] Setting property:', propName, '=', newValue);
+        if (resolvedProp.key !== null) {
+          propsToSet[resolvedProp.key] = newValue;
+          console.log('🌉 [F-MCP ATezer Bridge] Setting property:', resolvedProp.key, '=', newValue);
+          // Prefix match is first-match-wins (unchanged); report when it was a guess
+          if (resolvedProp.matches.length > 1) {
+            sipAmbiguous.push({ name: propName, used: resolvedProp.key, matches: resolvedProp.matches });
+          }
         } else {
-          // Try to find a matching property with a suffix (for TEXT/BOOLEAN/INSTANCE_SWAP)
-          var foundMatch = false;
-          for (var existingProp in currentProps) {
-            // Check if this is the base property name with a node ID suffix
-            if (existingProp.startsWith(propName + '#')) {
-              propsToSet[existingProp] = newValue;
-              console.log('🌉 [F-MCP ATezer Bridge] Found suffixed property:', existingProp, '=', newValue);
-              foundMatch = true;
-              break;
-            }
-          }
-
-          if (!foundMatch) {
-            console.warn('🌉 [F-MCP ATezer Bridge] Property not found:', propName, '- Available:', Object.keys(currentProps).join(', '));
-          }
+          console.warn('🌉 [F-MCP ATezer Bridge] Property not found:', propName, '- Available:', Object.keys(currentProps).join(', '));
+          sipSkipped.push({ name: propName, reason: 'property not found', available: Object.keys(currentProps) });
         }
       }
 
@@ -3710,34 +5477,42 @@ figma.ui.onmessage = async (msg) => {
       var respMc = null;
       try { respMc = await node.getMainComponentAsync(); } catch (e) { respMc = null; }
 
+      var sipInstance = {
+        id: node.id,
+        name: node.name,
+        componentId: respMc ? respMc.id : null,
+        propertiesSet: Object.keys(propsToSet),
+        currentProperties: Object.keys(updatedProps).reduce(function(acc, key) {
+          acc[key] = {
+            type: updatedProps[key].type,
+            value: updatedProps[key].value
+          };
+          return acc;
+        }, {})
+      };
+      // Honest results: additive optional fields; success semantics unchanged
+      if (sipSkipped.length > 0) sipInstance.skipped = sipSkipped;
+      if (sipAmbiguous.length > 0) sipInstance.ambiguous = sipAmbiguous;
+
       figma.ui.postMessage({
         type: 'SET_INSTANCE_PROPERTIES_RESULT',
         requestId: msg.requestId,
         success: true,
-        instance: {
-          id: node.id,
-          name: node.name,
-          componentId: respMc ? respMc.id : null,
-          propertiesSet: Object.keys(propsToSet),
-          currentProperties: Object.keys(updatedProps).reduce(function(acc, key) {
-            acc[key] = {
-              type: updatedProps[key].type,
-              value: updatedProps[key].value
-            };
-            return acc;
-          }, {})
-        }
+        instance: sipInstance
       });
 
     } catch (error) {
       var errorMsg = error && error.message ? error.message : String(error);
       console.error('🌉 [F-MCP ATezer Bridge] Set instance properties error:', errorMsg);
-      figma.ui.postMessage({
+      var sipErrResp = {
         type: 'SET_INSTANCE_PROPERTIES_RESULT',
         requestId: msg.requestId,
         success: false,
         error: errorMsg
-      });
+      };
+      if (sipSkipped.length > 0) sipErrResp.skipped = sipSkipped;
+      if (sipAmbiguous.length > 0) sipErrResp.ambiguous = sipAmbiguous;
+      figma.ui.postMessage(sipErrResp);
     }
   }
 
@@ -3746,18 +5521,22 @@ figma.ui.onmessage = async (msg) => {
   // ============================================================================
   else if (msg.type === 'GET_DOCUMENT_STRUCTURE') {
     try {
-      await figma.loadAllPagesAsync();
+      await fmcpReadBudget(figma.loadAllPagesAsync(), FMCP_READ_BUDGETS.loadAllPages, 'loadAllPagesAsync', fmcpStampDeadline(msg));
 
       // v1.8.0: Use != null instead of || so depth=0 is preserved (|| would rewrite 0 to default).
       var depth = Math.min(Math.max(msg.depth != null ? msg.depth : 1, 0), 3);
+      var depthClamped = msg.depth != null && Number(msg.depth) > 3 ? { requested: Number(msg.depth), applied: depth } : null;
       var verbosity = msg.verbosity || 'summary';
       var opts = {
+        textRanges: msg.textRanges === true,
         verbosity: verbosity,
         includeLayout: msg.includeLayout === true,
         includeVisual: msg.includeVisual === true,
         includeTypography: msg.includeTypography === true,
         includeCodeReady: msg.includeCodeReady !== false,
-        outputHint: msg.outputHint || null
+        outputHint: msg.outputHint || null,
+        truncationMarkers: msg.truncationMarkers === true,
+        _cut: { nodes: 0 }
       };
 
       var document = {
@@ -3772,7 +5551,9 @@ figma.ui.onmessage = async (msg) => {
         type: 'GET_DOCUMENT_STRUCTURE_RESULT',
         requestId: msg.requestId,
         success: true,
-        data: { document: document, fileKey: figma.fileKey, fileName: figma.root.name }
+        data: fmcpWithDepthSummary(depthClamped
+          ? { document: document, fileKey: figma.fileKey, fileName: figma.root.name, depthClamped: depthClamped }
+          : { document: document, fileKey: figma.fileKey, fileName: figma.root.name }, opts, depth)
       });
     } catch (error) {
       var errMsg = error && error.message ? error.message : String(error);
@@ -3799,7 +5580,7 @@ figma.ui.onmessage = async (msg) => {
           error: 'nodeId is required'
         });
       } else {
-        var targetNode = await figma.getNodeByIdAsync(nodeId);
+        var targetNode = await fmcpNodeById(nodeId);
         if (!targetNode) {
           figma.ui.postMessage({
             type: 'GET_NODE_CONTEXT_RESULT',
@@ -3811,14 +5592,18 @@ figma.ui.onmessage = async (msg) => {
           // v1.8.0: Context-safe defaults — depth=1, verbosity="summary" (was depth=2, verbosity="standard").
           // Use != null instead of || so depth=0 is preserved.
           var depthNode = Math.min(Math.max(msg.depth != null ? msg.depth : 1, 0), 3);
+          var depthClampedNode = msg.depth != null && Number(msg.depth) > 3 ? { requested: Number(msg.depth), applied: depthNode } : null;
           var verbosityNode = msg.verbosity || 'summary';
           var optsNode = {
+            textRanges: msg.textRanges === true,
             verbosity: verbosityNode,
             includeLayout: msg.includeLayout === true,
             includeVisual: msg.includeVisual === true,
             includeTypography: msg.includeTypography === true,
             includeCodeReady: msg.includeCodeReady !== false,
-            outputHint: msg.outputHint || null
+            outputHint: msg.outputHint || null,
+            truncationMarkers: msg.truncationMarkers === true,
+            _cut: { nodes: 0 }
           };
 
           var nodeTree = await buildNodePayload(targetNode, 0, depthNode, optsNode);
@@ -3826,11 +5611,9 @@ figma.ui.onmessage = async (msg) => {
             type: 'GET_NODE_CONTEXT_RESULT',
             requestId: msg.requestId,
             success: true,
-            data: {
-              node: nodeTree,
-              fileKey: figma.fileKey || null,
-              fileName: figma.root.name
-            }
+            data: fmcpWithDepthSummary(depthClampedNode
+              ? { node: nodeTree, fileKey: figma.fileKey || null, fileName: figma.root.name, depthClamped: depthClampedNode }
+              : { node: nodeTree, fileKey: figma.fileKey || null, fileName: figma.root.name }, optsNode, depthNode)
           });
         }
       }
@@ -3854,11 +5637,14 @@ figma.ui.onmessage = async (msg) => {
       type: 'CONSOLE_LOGS_RESULT',
       requestId: msg.requestId,
       success: true,
-      data: { logs: slice, total: __consoleLogBuffer.length }
+      data: __consoleLogDropped > 0
+        ? { logs: slice, total: __consoleLogBuffer.length, dropped: __consoleLogDropped }
+        : { logs: slice, total: __consoleLogBuffer.length }
     });
   }
   else if (msg.type === 'CLEAR_CONSOLE') {
     __consoleLogBuffer.length = 0;
+    __consoleLogDropped = 0;
     figma.ui.postMessage({
       type: 'CLEAR_CONSOLE_RESULT',
       requestId: msg.requestId,
@@ -3996,7 +5782,7 @@ figma.ui.onmessage = async (msg) => {
       var nodes = [];
       var parent = null;
       for (var n = 0; n < nodeIds.length; n++) {
-        var nd = await figma.getNodeByIdAsync(nodeIds[n]);
+        var nd = await fmcpNodeById(nodeIds[n]);
         if (!nd) throw new Error('Node not found: ' + nodeIds[n]);
         if (nd.type !== 'COMPONENT') throw new Error('Node is not a COMPONENT: ' + nodeIds[n]);
         nodes.push(nd);
@@ -4032,26 +5818,60 @@ figma.ui.onmessage = async (msg) => {
       function styleToSummary(s) {
         return { id: s.id, name: s.name };
       }
+      // Full detail: every readable style field, read BY NAME (host objects only expose "id"
+      // to Object.keys) and copied generically, so effect types the plugin has never heard of
+      // (GLASS, NOISE, TEXTURE, SHADER ...) and fields we do not know about survive intact.
+      var STYLE_FIELDS = [
+        'type', 'key', 'remote', 'descriptionMarkdown',
+        // PaintStyle / EffectStyle / GridStyle / CustomAnimationStyle payloads
+        'paints', 'effects', 'layoutGrids', 'animationEntries',
+        // TextStyle
+        'fontName', 'fontSize', 'letterSpacing', 'lineHeight', 'textCase', 'textDecoration',
+        'paragraphIndent', 'paragraphSpacing', 'listSpacing', 'leadingTrim', 'textWrapStyle',
+        'hangingPunctuation', 'hangingList',
+        // variable bindings (aliases per field / per array index)
+        'boundVariables'
+      ];
       function styleToFull(s) {
-        var o = { id: s.id, name: s.name, description: s.description || '' };
-        if (s.paints) o.paints = s.paints;
-        if (s.fontName) o.fontName = s.fontName;
-        if (s.fontSize !== undefined) o.fontSize = s.fontSize;
-        if (s.effects) o.effects = s.effects;
+        var o = { id: s.id, name: s.name, description: fmcpRead(s, 'description') || '' };
+        for (var fi = 0; fi < STYLE_FIELDS.length; fi++) {
+          var fv = fmcpRead(s, STYLE_FIELDS[fi]);
+          if (fv === undefined) continue;
+          o[STYLE_FIELDS[fi]] = fmcpClone(fv);
+        }
+        var links = fmcpRead(s, 'documentationLinks');
+        if (Array.isArray(links) && links.length > 0) o.documentationLinks = fmcpClone(links);
         return o;
       }
 
       var mapFn = verbosity === 'full' ? styleToFull : styleToSummary;
 
+      var data = {
+        paintStyles: paints.map(mapFn),
+        textStyles: texts.map(mapFn),
+        effectStyles: effects.map(mapFn)
+      };
+      // Grid and animation styles (additive keys; skipped when the host lacks the API).
+      if (typeof figma.getLocalGridStylesAsync === 'function') {
+        try {
+          data.gridStyles = (await figma.getLocalGridStylesAsync()).map(mapFn);
+        } catch (gridErr) {
+          data.gridStylesError = gridErr && gridErr.message ? gridErr.message : String(gridErr);
+        }
+      }
+      if (typeof figma.getLocalCustomAnimationStylesAsync === 'function') {
+        try {
+          data.customAnimationStyles = (await figma.getLocalCustomAnimationStylesAsync()).map(mapFn);
+        } catch (animErr) {
+          data.customAnimationStylesError = animErr && animErr.message ? animErr.message : String(animErr);
+        }
+      }
+
       figma.ui.postMessage({
         type: 'GET_LOCAL_STYLES_RESULT',
         requestId: msg.requestId,
         success: true,
-        data: {
-          paintStyles: paints.map(mapFn),
-          textStyles: texts.map(mapFn),
-          effectStyles: effects.map(mapFn)
-        }
+        data: data
       });
     } catch (error) {
       var errMsg = error && error.message ? error.message : String(error);
@@ -4062,6 +5882,11 @@ figma.ui.onmessage = async (msg) => {
         error: errMsg
       });
     }
+  }
+  // Read-everything handlers (GET_NODE_JSON, GET_IMAGE_BYTES, GET_SELECTION, GET_ANNOTATIONS,
+  // GET_DEV_RESOURCES, GET_MEASUREMENTS, GET_TEXT_SEGMENTS, GET_PLUGIN_DATA, GET_REACTIONS).
+  else if (Object.prototype.hasOwnProperty.call(FMCP_READ_HANDLERS, msg.type)) {
+    await fmcpRunReadHandler(msg);
   }
 };
 

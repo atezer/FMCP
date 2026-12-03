@@ -33,7 +33,32 @@ export interface TruncateResult {
     truncatedSizeKB: number;
     wasTruncated: boolean;
     itemsRemoved: number;
+    /** Structured details of what the plugin guard cut (set by truncatePluginResponse). */
+    guardInfo?: PluginGuardInfo;
 }
+/** What truncatePluginResponse removed — feeds the `_page` marker. */
+export interface PluginGuardInfo {
+    /** "prune-1".."prune-4" (node tree stages) or "generic". */
+    stage: string;
+    /** Field names removed from nodes (e.g. boundVariables). Empty when none. */
+    droppedFields: string[];
+    /** Children removed from their parent arrays (stage 1). */
+    nodesPruned: number;
+    /** Node count before / after pruning (node trees only). */
+    totalNodes?: number;
+    returnedNodes?: number;
+    /** First ids of pruned children, for follow-up fetches by nodeId. */
+    prunedChildIds: string[];
+    /** Pruned children whose id is not listed under _childrenTruncated.ids (cap reached). */
+    childIdsOmitted: number;
+    /** Items/strings/objects cut by generic truncation. */
+    genericItemsRemoved?: number;
+}
+/** Max pruned-child ids kept per parent node / in the whole tree. */
+export declare const CHILD_IDS_PER_NODE_CAP = 200;
+export declare const CHILD_IDS_TOTAL_CAP = 2000;
+/** Size budget of all kept pruned-child ids (JSON bytes): min(this, maxKB / 2). Long instance ids (I1:2;3:4;...) made the count caps alone overshoot maxKB. */
+export declare const CHILD_IDS_MAX_BYTES: number;
 /** Estimate token count from data (≈1 token per 4 chars of JSON). */
 export declare function estimateTokens(data: unknown): number;
 /** Calculate KB size of data. */
@@ -57,10 +82,23 @@ export declare function truncateRestResponse(endpoint: string, data: unknown, ma
 export declare function truncatePluginResponse(data: unknown, toolName: string, opts?: {
     maxKB?: number;
 }): TruncateResult;
+export interface GuardOptions {
+    /** Size threshold in KB (default 80, capped at PLUGIN_SIZE_THRESHOLDS.MAX_KB). */
+    maxKB?: number;
+    /**
+     * Wrap a truncated root array as {items, _truncated, _page}. Only used when the
+     * caller opted in (output/maxKB given) so old consumers still get a bare array.
+     */
+    wrapArray?: boolean;
+}
 /**
  * Guard a plugin payload for a tool response. Always leaves a truncation marker
  * when data was cut (full _responseGuard when debug, compact one otherwise) so
  * the caller never mistakes a truncated payload for the complete one.
+ *
+ * Additive `_page` marker (v1.10.2) carries the structured details: stage,
+ * droppedFields, counts and how to get the rest. `_truncated` / `_responseGuard`
+ * keep their previous shape for old consumers.
  */
-export declare function guardPluginPayload(data: unknown, toolName: string, debug?: boolean): unknown;
+export declare function guardPluginPayload(data: unknown, toolName: string, debug?: boolean, opts?: GuardOptions): unknown;
 //# sourceMappingURL=response-guard.d.ts.map

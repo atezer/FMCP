@@ -5,7 +5,7 @@ Kaynak: `dist/local-plugin-only.js` içindeki `registerTool("figma_*")` çağrı
 ## Mimari
 
 F-MCP yalnızca **plugin-only** modunu destekler:
-- **Giriş:** `dist/local-plugin-only.js` (63 araç)
+- **Giriş:** `dist/local-plugin-only.js` (72 araç)
 - **Bağlantı:** WebSocket plugin bridge (port 5454)
 - **Gereksinim:** F-MCP ATezer Bridge plugin Figma’da çalışıyor olmalı
 - **REST token:** Zorunlu değil (opsiyonel `figma_set_rest_token` ile ayarlanabilir)
@@ -20,6 +20,7 @@ F-MCP yalnızca **plugin-only** modunu destekler:
 - **Stiller:** `figma_get_styles`
 - **Tasarım oluşturma:** `figma_execute`, `figma_create_frame`, `figma_create_text`, `figma_create_rectangle`, `figma_create_group`, `figma_create_mini_ds`, `figma_clone_screen_to_device`
 - **DS denetimi:** `figma_validate_screen`, `figma_scan_ds_compliance`
+- **Okuma (her şeyi oku):** `figma_get_node_json`, `figma_get_image_bytes`, `figma_get_selection`, `figma_get_annotations`, `figma_get_dev_resources`, `figma_get_measurements`, `figma_get_text_segments`, `figma_get_plugin_data`, `figma_get_reactions`
 - **Prototip:** `figma_create_prototype_connection`, `figma_get_prototype_connections`, `figma_set_flow_starting_point`, `figma_create_interaction`, `figma_set_scroll_behavior`
 - **Konsol:** `figma_get_console_logs`, `figma_watch_console`, `figma_clear_console`
 - **Export / görsel:** `figma_capture_screenshot`, `figma_export_nodes`
@@ -64,6 +65,15 @@ F-MCP yalnızca **plugin-only / WebSocket** modunu destekler:
 | | `figma_get_component_image` | Just the component image |
 | | `figma_get_file_data` | File structure with verbosity control |
 | | `figma_get_design_context` | Design context for a node or file |
+| **Okuma (her şeyi oku)** | `figma_get_node_json` | Complete REST-equivalent JSON of a node |
+| | `figma_get_image_bytes` | Original bytes of an image fill (written to a file) |
+| | `figma_get_selection` | Current selection, page, viewport |
+| | `figma_get_annotations` | Designer annotations on a node (deep optional) |
+| | `figma_get_dev_resources` | Dev Mode links attached to a node |
+| | `figma_get_measurements` | Measurement callouts on a page |
+| | `figma_get_text_segments` | Styled runs of a TEXT node |
+| | `figma_get_plugin_data` | Plugin data / shared data on a node |
+| | `figma_get_reactions` | Full prototype reactions of a node or page |
 | **Tasarım Oluşturma** | `figma_execute` | Run Figma Plugin API code |
 | | `figma_create_frame` | Create a frame node |
 | | `figma_create_text` | Create a text node |
@@ -415,6 +425,24 @@ figma_get_file_data({
 - Document tree (filtered by verbosity)
 - Component/style counts
 - Statistics (if `enrich: true`)
+
+---
+
+## Okuma Araçları (her şeyi oku)
+
+Dokuz salt-okunur araç; hiçbiri belgeyi değiştirmez, REST token gerekmez. Hepsi `fileKey` / `figmaUrl` ile belirli bir bağlı dosyaya yönlendirilir (verilirse sıkıdır: başka dosyaya düşmez). Büyük sonuçlarda satır içi yanıt sınırlıdır ve `_page` kırpmayı gösterir; `output:'file'` eksiksiz JSON'u dosyaya yazar, `maxKB` (en çok 250) satır içi sınırı yükseltir. Plugin eskiyse (yöntemi bilmiyorsa ya da zaman aşımına uğrarsa) araç başarı döndürmez: `category: PLUGIN_OUTDATED` / `TIMEOUT`, gereken eklenti sürümü ve geçici çözüm (figma_execute ya da REST) ile açıklayıcı hata verir.
+
+| Araç | Parametreler | Döner |
+|------|--------------|-------|
+| `figma_get_node_json` | `nodeId`, `geometry?:'paths'` | `document`, `components`, `componentSets`, `styles`, `sizeBytes`. Büyükse `_page`; tamamı için `output:'file'` |
+| `figma_get_image_bytes` | `imageHash` ya da `nodeId`, `paintIndex?`, `paintSource?`, `maxBytes?`, `output?:'file'\|'inline'`, `maxKB?` | Varsayılan `output:'file'`: bayt dosyaya yazılır → `{filePath, mime, width, height, sizeBytes}`. `inline`: base64 yalnız `maxKB` (varsayılan 64) altında; aksi hâlde `tooLarge` reddi. Video dolguda bayt yok |
+| `figma_get_selection` | `maxItems?` | `selection[]` (id, ad, tip, boyut, yol), `page`, `viewport`, `pages` |
+| `figma_get_annotations` | `nodeId`, `deep?`, `maxNodes?` | `results[]` (annotation + kategori), `capped`, `unsupportedNodes` |
+| `figma_get_dev_resources` | `nodeId`, `includeChildren?`, `maxItems?` | `resources[]` (name, url, nodeId), `count`, `capped` |
+| `figma_get_measurements` | `pageId?`, `maxItems?` | `measurements[]` (start/end/offset/freeText), `count`, `capped` |
+| `figma_get_text_segments` | `nodeId`, `fields?`, `start?`, `end?`, `maxSegments?` | `segments[]` (characters, start, end, seçilen alanlar), `fieldsUnavailable?` |
+| `figma_get_plugin_data` | `nodeId`, `keys?`, `sharedNamespace?`, `maxKeys?` | `pluginData` (yalnız bu eklentinin kimliği), `shared?` |
+| `figma_get_reactions` | `nodeId` ya da `pageId`, `deep?`, `maxNodes?`, `includeFlowStartingPoints?` | `results[]` (tam trigger/action), `flowStartingPoints?`, `clonedCuts` |
 
 ---
 

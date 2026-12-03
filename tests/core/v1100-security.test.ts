@@ -15,7 +15,7 @@ type AnyServer = Record<string, any>;
 
 /** Start the bridge's real HTTP+WS stack on an ephemeral port (bypasses port scanning). */
 async function startOnEphemeralPort(): Promise<{ bridge: PluginBridgeServer; port: number }> {
-	const bridge = new PluginBridgeServer(5454);
+	const bridge = new PluginBridgeServer(5454, { siblingPorts: [] });
 	const b = bridge as unknown as AnyServer;
 	const http = b.createBridgeHttpServer();
 	await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
@@ -124,7 +124,7 @@ describe("bridge HTTP/WS hardening (ephemeral port)", () => {
 
 describe("routing (strict fileKey, ambiguous writes)", () => {
 	function withClients(files: Array<string | null>): PluginBridgeServer {
-		const bridge = new PluginBridgeServer(5454);
+		const bridge = new PluginBridgeServer(5454, { siblingPorts: [] });
 		const clients = (bridge as unknown as AnyServer).clients as Map<string, unknown>;
 		files.forEach((fileKey, i) =>
 			clients.set(`c${i}`, {

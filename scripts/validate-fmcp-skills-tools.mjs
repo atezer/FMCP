@@ -20,6 +20,9 @@ const ROOT = join(__dirname, "..");
 
 const SOURCE_FILES = [
 	join(ROOT, "src/local-plugin-only.ts"),
+	...readdirSync(join(ROOT, "src/tools"))
+		.filter((f) => f.endsWith(".ts"))
+		.map((f) => join(ROOT, "src/tools", f)),
 ];
 
 const SKILLS_DIR = join(ROOT, "skills");

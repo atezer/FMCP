@@ -52,15 +52,37 @@ export interface ConnectedFileInfo {
     pluginVersion: string | null;
     connectedAt: number;
 }
+/** Sibling bridge discovered on a neighbouring port (v1.10.2+). */
+export interface SiblingBridgeInfo {
+    port: number;
+    /** null when the sibling is too old to report a version on /status. */
+    version: string | null;
+    clients: number;
+    uptime: number;
+    idleSeconds?: number;
+    checkedAt: number;
+}
+/** Which connected file a request without explicit fileKey would be routed to. */
+export interface RoutedTarget {
+    clientId: string;
+    fileKey: string | null;
+    fileName: string | null;
+}
 export interface FigmaRestTokenInfo {
     token: string;
     setAt: number;
+    /** First 8 hex chars of sha256(token): lets two sessions compare tokens without exposing one. */
+    fingerprint: string;
+    /** Which client / file set the token ("env", "plugin-ui:<file>", "mcp-tool:<client>"), when known. */
+    setBy?: string;
     rateLimit?: {
         remaining: number;
         limit: number;
         resetAt: number;
     };
 }
+/** First 8 hex chars of sha256(token). Never returns or logs the token itself. */
+export declare function tokenFingerprint(token: string): string;
 export declare class PluginBridgeServer {
     private wss;
     private httpServer;
@@ -72,6 +94,10 @@ export declare class PluginBridgeServer {
     private clientIdCounter;
     /** v1.9.1+ Sibling bridge discovery state — cached list of active fmcp ports. */
     private knownSiblings;
+    /** v1.10.2+: per-port details of the siblings above (version etc.). */
+    private siblingInfo;
+    /** v1.10.2+: listeners notified whenever the set of connected clients/files changes. */
+    private clientsChangedListeners;
     private siblingProbeInterval;
     /** Figma REST API token (in-memory only, never written to disk). */
     private figmaRestToken;
@@ -79,8 +105,13 @@ export declare class PluginBridgeServer {
     private clientName;
     /** User/config preferred port (before clamp and fallback). */
     private readonly preferredPort;
+    /** Ports scanned for sibling bridges (injectable so tests never touch real ports). */
+    private readonly siblingPorts;
+    /** v1.10.2+: true once at least one sibling probe has completed (K6). */
+    private siblingsProbed;
     constructor(port: number, options?: {
         auditLogPath?: string;
+        siblingPorts?: number[];
     });
     /** Detect AI client name from env vars (instant, no I/O). */
     private detectClientNameSync;
@@ -121,6 +152,22 @@ export declare class PluginBridgeServer {
     isListening(): boolean;
     private generateClientId;
     private findClientByFileKey;
+    /**
+     * v1.10.2: subscribe to client set changes (connect, handshake "ready", disconnect).
+     * Used by the MCP layer to drop response-cache entries that may belong to another file.
+     * Returns an unsubscribe function.
+     */
+    onClientsChanged(cb: () => void): () => void;
+    private notifyClientsChanged;
+    /**
+     * v1.10.2: the client a request with this fileKey (or none) is routed to right now.
+     * Mirrors request() routing without sending anything. Null when nothing matches.
+     */
+    resolveRoutedClient(fileKey?: string): RoutedTarget | null;
+    /** Number of requests awaiting a plugin response. */
+    getPendingRequestCount(): number;
+    /** v1.10.2: last known details of sibling bridges (other ports, other versions). */
+    getSiblingBridges(): SiblingBridgeInfo[];
     private getDefaultClient;
     /**
      * v1.10.0: strict — when a fileKey is given, only that file's client is returned.
@@ -158,6 +205,10 @@ export declare class PluginBridgeServer {
      * Node.js network errors stay in server stdout, NEVER leak to plugin browser DevTools.
      */
     private probeSiblingBridges;
+    /** v1.10.2: has a sibling probe finished yet? (false → empty sibling info means "not known yet") */
+    hasProbedSiblings(): boolean;
+    /** v1.10.2: like probeSiblingBridges but returns per-port details (version, clients). Port list is injectable for tests. */
+    probeSiblingInfo(ports: number[]): Promise<SiblingBridgeInfo[]>;
     /**
      * v1.9.1+ Broadcast activeBridges update to all connected plugin clients.
      * Used when periodic probe detects a new sibling (or one disappears).
@@ -191,14 +242,16 @@ export declare class PluginBridgeServer {
      * If fileKey is specified, routes to the client serving that file.
      * Otherwise routes to the most recently connected client.
      */
-    request<T = unknown>(method: string, params?: Record<string, unknown>, fileKey?: string): Promise<T>;
+    request<T = unknown>(method: string, params?: Record<string, unknown>, fileKey?: string, timeoutMs?: number): Promise<T>;
     isConnected(fileKey?: string): boolean;
     listConnectedFiles(): ConnectedFileInfo[];
     connectedClientCount(): number;
     private rejectPendingForClient;
     private rejectAllPending;
-    setFigmaRestToken(token: string): void;
+    setFigmaRestToken(token: string, setBy?: string): void;
     clearFigmaRestToken(): void;
+    /** Name of the AI client this bridge was started by (Claude, Cursor, ...; "MCP" when unknown). */
+    getClientName(): string;
     getFigmaRestToken(): FigmaRestTokenInfo | null;
     updateRateLimit(remaining: number, limit: number, resetAt: number): void;
     stop(): void;

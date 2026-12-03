@@ -48,13 +48,14 @@ jobs:
       - name: Committed dist/ matches the source
         if: matrix.node == '22'
         run: |
-          git diff --exit-code -- dist || (echo "FAIL: dist/ is stale — run 'npm run build' and commit dist/" && exit 1)
+          # `git status --porcelain` also lists UNTRACKED new files (git diff does not)
+          test -z "$(git status --porcelain -- dist)" || (git status --short -- dist && echo "FAIL: dist/ is stale or has uncommitted/untracked files — run 'npm run build' and commit dist/" && exit 1)
 
       - name: Embedded skills are regenerated
         if: matrix.node == '22'
         run: |
           npm run generate:embedded-skills
-          git diff --exit-code -- src/core/embedded-skills.ts || (echo "FAIL: run 'npm run generate:embedded-skills' and commit" && exit 1)
+          test -z "$(git status --porcelain -- src/core/embedded-skills.ts)" || (git status --short -- src/core/embedded-skills.ts && echo "FAIL: run 'npm run generate:embedded-skills' and commit" && exit 1)
 
       - name: Tool names in skills/commands/docs match registerTool
         if: matrix.node == '22'

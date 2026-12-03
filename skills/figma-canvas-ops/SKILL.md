@@ -81,7 +81,7 @@ active-ds.md `❌` ise: "Hangi DS? (Ana-DS / Material / HIG / Kendi / Hiçbiri)"
 
 4. **`console.log()` dönmez** — `return` kullan.
 
-5. **Küçük adımlarla çalış.** Timeout: varsayılan 15000ms, max 30000ms.
+5. **Küçük adımlarla çalış.** Timeout: `timeout` verilmezse okuma kodu için 15000ms, belgeyi değiştiren ya da kütüphaneden import eden kod için 30000ms. Verilen değer 3000–30000ms aralığına sıkıştırılır ve sıkıştırma `_metrics.timeoutRequested` ile bildirilir. Zaman aşımı kodu iptal etmez; tekrar çalıştırmadan önce sonucu oku.
 
    ### 5a. CHUNKING MANDATE (v2.0)
 
@@ -272,7 +272,8 @@ FILL boyutlandırma: ÖNCE appendChild, SONRA `layoutSizingHorizontal = "FILL"` 
 ## 4. Bileşen ve Instance Kalıpları
 
 ```js
-// Local component
+// Local component (figma.root araması için önce tüm sayfalar yüklenmeli)
+await figma.loadAllPagesAsync();
 const comp = figma.root.findOne(n => n.type === "COMPONENT" && n.name === "Button");
 const instance = comp.createInstance();
 

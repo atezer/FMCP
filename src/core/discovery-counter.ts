@@ -8,6 +8,8 @@
  * - WARN: 8 keşif call — response'a _warnings eklenir
  * - BLOCK: 12 keşif call — response'a _DISCOVERY_BUDGET_EXCEEDED_BLOCKING flag
  * - Reset: ilk mutation call (figma_execute non-read-only, validate, scan) veya yeni server process
+ * - TTL (v1.10.2): son çağrıdan bu yana 10 dk geçtiyse sayaç sıfırlanır — salt okuma
+ *   (denetim/analiz) oturumu süreç ömrü boyunca BLOCKING'de kalmasın.
  *
  * Discovery tool classification:
  * - figma_get_* (file_data, design_context, metadata, styles, variables, library_variables, screenshot)
@@ -66,14 +68,30 @@ export type DiscoveryBudgetResult = {
 	_DISCOVERY_BUDGET_EXCEEDED_BLOCKING?: boolean;
 };
 
+/** Idle gap after which the counter starts over (same idea as the blocking tracker's TTL). */
+const DISCOVERY_TTL_MS = 10 * 60 * 1000;
+
 export class DiscoveryCounter {
 	private count = 0;
+	private lastCallAt = 0;
 	private readonly WARN_THRESHOLD: number;
 	private readonly BLOCK_THRESHOLD: number;
 
-	constructor(warnThreshold = 8, blockThreshold = 12) {
+	constructor(
+		warnThreshold = 8,
+		blockThreshold = 12,
+		private readonly ttlMs = DISCOVERY_TTL_MS,
+		private readonly now: () => number = Date.now,
+	) {
 		this.WARN_THRESHOLD = warnThreshold;
 		this.BLOCK_THRESHOLD = blockThreshold;
+	}
+
+	/** Reset the counter when the last call is older than the TTL. */
+	private expireIfIdle(): void {
+		if (this.count > 0 && this.now() - this.lastCallAt > this.ttlMs) {
+			this.count = 0;
+		}
 	}
 
 	/**
@@ -82,6 +100,8 @@ export class DiscoveryCounter {
 	 * @param executeCode - For figma_execute, the code string (pattern analysis)
 	 */
 	track(toolName: string, executeCode?: string): DiscoveryBudgetResult {
+		this.expireIfIdle();
+		this.lastCallAt = this.now();
 		const category = this.classify(toolName, executeCode);
 		if (category === "build") {
 			// Reset on first build call — this signals transition from discovery to build phase
@@ -98,6 +118,7 @@ export class DiscoveryCounter {
 	 * Peek at current budget without tracking (useful for response injection).
 	 */
 	snapshot(): DiscoveryBudgetResult {
+		this.expireIfIdle();
 		const out: DiscoveryBudgetResult = { count: this.count };
 		if (this.count >= this.BLOCK_THRESHOLD) {
 			out._DISCOVERY_BUDGET_EXCEEDED_BLOCKING = true;
@@ -118,6 +139,7 @@ export class DiscoveryCounter {
 	}
 
 	getCount(): number {
+		this.expireIfIdle();
 		return this.count;
 	}
 
