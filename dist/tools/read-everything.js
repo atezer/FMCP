@@ -27,13 +27,13 @@ const OUTPUT_SCHEMA = {
     output: z
         .enum(["inline", "file"])
         .optional()
-        .describe("inline (default): response guard applies (80 KB, `_page` marks any cut). file: the COMPLETE JSON is written to the data folder and only {filePath, sizeKB, summary} is returned."),
+        .describe("inline (default): guarded to 80 KB (`_page` marks any cut). file: the COMPLETE JSON is saved to the data folder; returns {filePath, sizeKB, summary}."),
     maxKB: z
         .number()
         .min(1)
         .max(250)
         .optional()
-        .describe("Inline response size limit in KB (default 80, max 250)."),
+        .describe("Inline limit in KB (default 80, max 250)."),
 };
 /** What to do instead while the plugin is old (per method). */
 const FALLBACKS = {
@@ -149,9 +149,16 @@ tooLargeExtra = {}) {
         error: failure("BAD_REPLY", `Unexpected reply from plugin for ${METHOD_TO_MESSAGE[method]} (no success flag).`, { hint: outdatedHint(method) }),
     };
 }
-function categorizeThrown(method, msg) {
-    if (/did not answer in time/i.test(msg))
+export function categorizeThrown(method, msg, err) {
+    // Structured flag first (plugin >= 1.10.3 on every handler); the text match is the fallback for older plugins.
+    const o = (err && typeof err === "object" ? err : {});
+    if (o.networkStalled === true || /did not answer in time/i.test(msg))
         return failure("NETWORK_STALLED", msg, {
+            ...(typeof o.api === "string" && { api: o.api }),
+            ...(typeof o.waitedMs === "number" && { waitedMs: o.waitedMs }),
+            ...(typeof o.restFallback === "string" && {
+                restFallback: o.restFallback,
+            }),
             hint: networkStalledHint(method),
         });
     if (/timed out/i.test(msg))
@@ -198,7 +205,7 @@ export function registerReadEverythingTools(deps) {
         }
         catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            return jsonResponse(decorate(categorizeThrown(method, msg)), true);
+            return jsonResponse(decorate(categorizeThrown(method, msg, err)), true);
         }
         const interpreted = interpretReply(method, reply, tooLargeExtra);
         if (!interpreted.ok)
@@ -223,7 +230,7 @@ export function registerReadEverythingTools(deps) {
     const nodeIdSchema = z.string().min(1).describe("Node id, e.g. '12:34'.");
     // ---- figma_get_node_json ----
     server.registerTool("figma_get_node_json", {
-        description: "Complete REST-equivalent JSON of one node (document, components, componentSets, styles) straight from the open file, no REST token. Use when get_design_context is not enough (every property, exact fills/effects/constraints). Large: the default inline reply is guarded (`_page` says what was cut); output:'file' returns everything in a file.",
+        description: "Complete REST-equivalent JSON of one node (document, components, componentSets, styles) from the open file, no REST token. Use when get_design_context is not enough (every property, exact fills/effects/constraints). The default inline reply is guarded (`_page` says what was cut); output:'file' returns everything in a file.",
         inputSchema: {
             nodeId: nodeIdSchema,
             geometry: z
@@ -407,7 +414,7 @@ export function registerReadEverythingTools(deps) {
     }, async (p) => runRead("figma_get_measurements", "getMeasurements", p, { pageId: p.pageId, maxItems: p.maxItems }, (data, ctx) => guarded("figma_get_measurements", data, ctx, p)));
     // ---- figma_get_text_segments ----
     server.registerTool("figma_get_text_segments", {
-        description: "Styled runs of a TEXT node: for every run its characters, start/end and font, size, weight, fills, text style, hyperlink, list options, bound variables... Use when a text mixes styles (get_design_context shows one style). Pass fields to limit; unreadable fields are named in fieldsUnavailable.",
+        description: "Styled runs of a TEXT node: per run characters, start/end, font, size, weight, fills, text style, hyperlink, list options, bound variables... Use when a text mixes styles (get_design_context shows one style). Pass fields to limit; unreadable fields are named in fieldsUnavailable.",
         inputSchema: {
             nodeId: nodeIdSchema,
             fields: z
@@ -459,7 +466,7 @@ export function registerReadEverythingTools(deps) {
     }, (data, ctx) => guarded("figma_get_plugin_data", data, ctx, p)));
     // ---- figma_get_reactions ----
     server.registerTool("figma_get_reactions", {
-        description: "Full prototype reactions of a node or page (triggers, actions incl. conditionals and variable actions, transitions), deep:true for the whole subtree. Pass a page id as nodeId (or pageId) for a page; flow starting points come with pages. Prefer over figma_get_prototype_connections when exact action details matter.",
+        description: "Full prototype reactions of a node or page (triggers, actions incl. conditionals and variable actions, transitions); deep:true for the whole subtree. Pass a page id as nodeId (or pageId) for a page; flow starting points come with pages. Prefer over figma_get_prototype_connections when exact action details matter.",
         inputSchema: {
             nodeId: z.string().min(1).optional().describe("Node or page id."),
             pageId: z

@@ -53,6 +53,12 @@ export interface PluginGuardInfo {
     childIdsOmitted: number;
     /** Items/strings/objects cut by generic truncation. */
     genericItemsRemoved?: number;
+    /** Stage "depth-cut": the tree was cut at this node level (root = 1) ... */
+    depthCutAt?: number;
+    /** ... and this many nodes were removed by that cut (their ids stay in _childrenTruncated). */
+    depthCutNodes?: number;
+    /** Stage "generic" on a node tree: node levels left after generic truncation (the tree collapsed to this many). */
+    depthCollapsedTo?: number;
 }
 /** Max pruned-child ids kept per parent node / in the whole tree. */
 export declare const CHILD_IDS_PER_NODE_CAP = 200;

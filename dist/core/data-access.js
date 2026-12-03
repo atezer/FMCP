@@ -148,6 +148,27 @@ export function writeDataBytes(content, ext, toolName, dir, hint) {
     }
     return { filePath, sizeBytes: Buffer.byteLength(content) };
 }
+const DEPTH_NOTE_KEYS = [
+    "depthClamped",
+    "_depthTruncated",
+    "_budgetTruncated",
+];
+/** Top-level depth/budget cut notes of a plugin payload (also under a `data` envelope), copied verbatim. */
+function depthNotesOf(data) {
+    const out = {};
+    if (!data || typeof data !== "object" || Array.isArray(data))
+        return out;
+    const top = data;
+    const inner = top.data && typeof top.data === "object" && !Array.isArray(top.data)
+        ? top.data
+        : undefined;
+    for (const k of DEPTH_NOTE_KEYS) {
+        const v = top[k] !== undefined ? top[k] : inner?.[k];
+        if (v !== undefined)
+            out[k] = v;
+    }
+    return out;
+}
 /**
  * The single place that turns a plugin payload into a tool response payload.
  * No output/maxKB → exactly the pre-existing guardPluginPayload behaviour.
@@ -157,13 +178,18 @@ export function finalizePluginPayload(data, toolName, opts) {
     if (opts.output === "file") {
         try {
             const written = writeDataFile(data, toolName, opts.dataDir, opts.hint);
+            const notes = depthNotesOf(data);
+            const cut = Object.keys(notes).length > 0;
             return {
                 success: true,
                 output: "file",
                 filePath: written.filePath,
                 sizeKB: written.sizeKB,
                 summary: written.summary,
-                hint: "Eksiksiz, kırpılmamış JSON dosyaya yazıldı (yanıtta veri yok). Dosyayı okuyarak devam edin; dosya sistemine erişiminiz yoksa maxKB (en çok 250) ya da daha dar kapsam (nodeId, depth) kullanın.",
+                ...notes,
+                hint: cut
+                    ? "JSON dosyaya yazıldı (yanıtta veri yok), ancak dosyadaki veri derinlik/bütçe nedeniyle kesildi; depthClamped/_depthTruncated/_budgetTruncated notlarına bakın. Dosyayı okuyarak devam edin; kesilen düğümleri nodeId ile ayrıca isteyin ya da depth'i düşürün."
+                    : "Eksiksiz, kırpılmamış JSON dosyaya yazıldı (yanıtta veri yok). Dosyayı okuyarak devam edin; dosya sistemine erişiminiz yoksa maxKB (en çok 250) ya da daha dar kapsam (nodeId, depth) kullanın.",
             };
         }
         catch (err) {
@@ -284,10 +310,10 @@ export async function runComponentSearch(fetchComponents, p, scanCache) {
     let fallback = false;
     if (!result) {
         try {
-            result = await fetchComponents({
+            result = throwIfPluginFailure(await fetchComponents({
                 currentPageOnly: p.currentPageOnly,
                 limit: undefined,
-            });
+            }));
             // only a payload the plugin did not cut at its own limit is a stable full list
             if (result?.data && result.data.truncatedByLimit !== true)
                 scanCache?.set(result);
@@ -296,13 +322,17 @@ export async function runComponentSearch(fetchComponents, p, scanCache) {
             const limit = p.limit && p.limit > 0 ? Math.floor(p.limit) : 0;
             if (!isScanTimeout(e) || limit === 0)
                 throw e;
+            // The same stalled loadAllPagesAsync would be awaited again by the limited scan: report the
+            // first failure instead of doubling the wait.
+            if (e.api === "loadAllPagesAsync")
+                throw e;
             // Full scan did not finish in time (huge file): previous behaviour, the plugin
             // stops at offset+limit. Never cached, never claims a total.
             fallback = true;
-            result = await fetchComponents({
+            result = throwIfPluginFailure(await fetchComponents({
                 currentPageOnly: p.currentPageOnly,
                 limit: Math.max(0, Math.floor(p.offset ?? 0)) + limit,
-            });
+            }));
         }
     }
     const data = result?.data;
@@ -328,9 +358,32 @@ export async function runComponentSearch(fetchComponents, p, scanCache) {
     });
 }
 /**
- * True when a full component scan ran out of time: the bridge/UI "timed out" texts, or the plugin's
- * own budget error ("Figma did not answer in time", structured flag networkStalled:true).
- * Both old message texts stay recognised.
+ * A plugin reply `{success:false, error, networkStalled?, ...}` becomes an Error whose message is the
+ * plugin's text and whose networkStalled / api / waitedMs / restFallback properties carry the structured
+ * fields, so `isScanTimeout` (and the fallback behind it) sees the flag. Any other reply passes through.
+ */
+export function throwIfPluginFailure(reply) {
+    if (reply &&
+        typeof reply === "object" &&
+        reply.success === false) {
+        const r = reply;
+        const err = new Error(typeof r.error === "string" ? r.error : "Plugin reported failure");
+        if (r.networkStalled === true)
+            err.networkStalled = true;
+        if (typeof r.api === "string")
+            err.api = r.api;
+        if (typeof r.waitedMs === "number")
+            err.waitedMs = r.waitedMs;
+        if (typeof r.restFallback === "string")
+            err.restFallback = r.restFallback;
+        throw err;
+    }
+    return reply;
+}
+/**
+ * True when a full component scan ran out of time: the structured flag networkStalled:true (checked
+ * first), or, for an older plugin that sends only text, the bridge/UI "timed out" and the plugin's
+ * "Figma did not answer in time" messages.
  */
 export function isScanTimeout(e) {
     if (e && typeof e === "object") {

@@ -138,9 +138,15 @@ export interface ComponentScanCache {
     set(v: ComponentScanPayload): void;
 }
 /**
- * True when a full component scan ran out of time: the bridge/UI "timed out" texts, or the plugin's
- * own budget error ("Figma did not answer in time", structured flag networkStalled:true).
- * Both old message texts stay recognised.
+ * A plugin reply `{success:false, error, networkStalled?, ...}` becomes an Error whose message is the
+ * plugin's text and whose networkStalled / api / waitedMs / restFallback properties carry the structured
+ * fields, so `isScanTimeout` (and the fallback behind it) sees the flag. Any other reply passes through.
+ */
+export declare function throwIfPluginFailure<T>(reply: T): T;
+/**
+ * True when a full component scan ran out of time: the structured flag networkStalled:true (checked
+ * first), or, for an older plugin that sends only text, the bridge/UI "timed out" and the plugin's
+ * "Figma did not answer in time" messages.
  */
 export declare function isScanTimeout(e: unknown): boolean;
 export declare const LIBRARY_SCAN_BUDGET_MS = 24000;
