@@ -45,7 +45,10 @@ import {
 	blockingTracker,
 	extractBlockingNodeIds,
 } from "./core/blocking-tracker.js";
-import { bootstrapInjector } from "./core/bootstrap-injector.js";
+import {
+	GUIDE_SKILL_NAMES,
+	bootstrapInjector,
+} from "./core/bootstrap-injector.js";
 import { registerReadEverythingTools } from "./tools/read-everything.js";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -3568,11 +3571,18 @@ export async function main() {
 		"figma_get_status",
 		{
 			description:
-				"Check if F-MCP ATezer Bridge plugin is connected and list all connected files. No REST API or token.",
-			inputSchema: {},
+				"Check if F-MCP ATezer Bridge plugin is connected and list all connected files. No REST API or token. _bootstrap carries the working rules on every call.",
+			inputSchema: {
+				includeGuide: z
+					.union([z.boolean(), z.enum(GUIDE_SKILL_NAMES), z.literal("full")])
+					.optional()
+					.describe(
+						'Workflow guide for clients that cannot load skill files. true: embedded essentials + index; "<skill-name>": that skill\'s full text; "full": all five (large).',
+					),
+			},
 			annotations: { readOnlyHint: true },
 		},
-		async () => {
+		async ({ includeGuide }) => {
 			const connected = bridge.isConnected();
 			const connectedFiles = bridge.listConnectedFiles();
 			const clientCount = bridge.connectedClientCount();
@@ -3614,8 +3624,8 @@ export async function main() {
 						? `Bridge port: ${currentPort}. Configure Figma plugin to Port: ${currentPort} or use auto-scan.`
 						: undefined;
 
-			// v1.9.7: Bootstrap injection — zero-click enforcement
-			const bootstrap = bootstrapInjector.getBootstrap();
+			// Bootstrap: rules on every call; essentials on the first; guide on request
+			const bootstrap = bootstrapInjector.getBootstrap({ includeGuide });
 			const nextStep = bootstrapInjector.injectNextStep("figma_get_status", {
 				pluginConnected: connected,
 			});

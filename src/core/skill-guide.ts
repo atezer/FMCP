@@ -9,6 +9,7 @@
 
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const GUIDE_SKILL_NAMES = [
 	"fmcp-intent-router",
@@ -42,6 +43,19 @@ export function stripFrontmatter(md: string): string {
 	return (after === -1 ? "" : text.slice(after + 1)).trim();
 }
 
+/** ESM altinda bu dosyanin dizini (file:// yigin satirindan); bulunamazsa undefined. */
+export function moduleDirFromStack(
+	stack = new Error().stack ?? "",
+): string | undefined {
+	const m = /(file:\/\/\S+?\/core\/skill-guide\.[cm]?js)/.exec(stack);
+	if (!m) return undefined;
+	try {
+		return dirname(fileURLToPath(m[1]));
+	} catch {
+		return undefined;
+	}
+}
+
 /** Paket `skills/` klasoru icin aday dizinler (ESM dist/core, ts-jest CJS, cwd). */
 function candidateSkillRoots(): string[] {
 	const dirs: string[] = [];
@@ -49,7 +63,12 @@ function candidateSkillRoots(): string[] {
 	if (typeof __dirname !== "undefined") {
 		dirs.push(resolve(__dirname, "..", "..", "skills"));
 	}
-	// ESM: giris dosyasi <kok>/dist/local-plugin-only.js (npx sembolik baglantisi cozulur)
+	// ESM (dist/core): bu modulun kendi konumu. import.meta ts-jest (CJS) altinda
+	// derlenmedigi icin yigin izindeki file:// adresinden okunur; giris dosyasindan
+	// ve calisma dizininden bagimsizdir.
+	const own = moduleDirFromStack();
+	if (own) dirs.push(resolve(own, "..", "..", "skills"));
+	// Yedek: giris dosyasi <kok>/dist/local-plugin-only.js (npx sembolik baglantisi cozulur)
 	const entry = process.argv[1];
 	if (entry) {
 		try {

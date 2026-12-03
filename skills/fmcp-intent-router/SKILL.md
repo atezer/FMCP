@@ -14,6 +14,22 @@ metadata:
 
 # F-MCP Intent Router — Universal Entry Gate
 
+<!-- EMBEDDED:START -->
+## Öz
+Her F-MCP talebinin giriş kapısı. Niyet netleşip onay alınmadan yazma aracı (`figma_execute`, `figma_create_frame`, `figma_clone_screen_to_device`) çalıştırma.
+
+- Sıra: `figma_get_status` → aktif DS belli mi (`.claude/design-systems/active-ds.md`, okunamıyorsa sohbetten) → niyet → eksik girdiler → özet + onay → hedef skill.
+- DS belirsizken `figma_get_status` dışında figma_* aracı çağırma, kütüphane tarama; önce "Hangi DS?" diye sor.
+- Niyet: yeni ekran ya da alternatif → generate-figma-screen; mevcut ekranı DS'ye hizala → apply-figma-design-system; denetim → audit-figma-design-system; kütüphane ya da token üret → generate-figma-library; Figma'dan kod → implement-design. Görsel ya da benchmark bağlantısı → önce inspiration-intake (yalnız yapı). Birden çok eşleşmede seçenekli tek soru sor.
+- Yaklaşım: "alternatif", "varyasyon", "yeniden tasarla" → build-from-scratch; klonlama önerme, benchmarkın hatalarını kopyalar. Yalnız "klonla", "aynı ekranı başka cihaza" → clone-to-device. Referans varsa yaklaşımı sorma.
+- Eksik girdileri ve özeti TEK soruda topla (en çok 4 madde, varsayılanlarıyla). Prompt'ta verileni sorma. "Devam", "tamam" sonrası soru sorma. "Sen seç" → makul varsayılan.
+- Onay kapısı atlanmaz: skill, cihaz, DS, referans, yaklaşım ve çıktıyı özetle, onaydan sonra uygula.
+- Benchmark: PAGE ise aday çerçeveleri listele; FRAME 25+ çocukluysa dur, küçük kardeş öner; INSTANCE ya da COMPONENT benchmark olamaz.
+- Hata: aynı araç ve parametreyle tekrar deneme; bir kez farklı parametreyle dene, ikinci hatada dur ve sor. Başarısız yazmadan kalan yarım düğümleri listele, onaysız silme.
+
+Tam metin: figma_get_status({includeGuide:"fmcp-intent-router"})
+<!-- EMBEDDED:END -->
+
 ## Neden Var?
 
 F-MCP Bridge'in 20+ SKILL'i var. Her biri farklı bir iş yapar (ekran oluşturma, denetim, kütüphane inşası, vb.) ve her biri farklı input'lar ister. Claude kullanıcı "figma'da ekran yap" dediğinde:

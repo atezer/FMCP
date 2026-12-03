@@ -12,6 +12,17 @@ metadata:
 
 # F-MCP Temel Kurallar
 
+<!-- EMBEDDED:START -->
+## Öz
+- Tasarım değerini (renk, font, boyut, boşluk, köşe, gölge) çalışma anında DS'ten oku, bağlı kullan. Kütüphane token'ı için `figma_get_library_variables`; `figma_get_variables` ve `figma_get_styles` yalnız yerel değer verir. Bulamazsan sor.
+- Soru ve seçenek metninde ham hex ya da px yazma: token adı ya da cihaz preset adı kullan.
+- Birden çok dosya bağlıyken her yazma çağrısına `fileKey` ya da `figmaUrl` ver. `TARGET_REQUIRED` gelirse listeden doğru dosyayı seç, belirsizse sor; kütüphane dosyalarına yazma.
+- `.claude/libraries/` varsa kayıtlı kütüphaneyi oku, fileKey'i oradan al.
+- Türkçe karakterleri doğru yaz.
+
+Tam metin: figma_get_status({includeGuide:"fmcp-project-rules"})
+<!-- EMBEDDED:END -->
+
 Bu skill, tüm F-MCP skill'leri ve komutları için geçerli olan temel kuralları tanımlar. Her Figma işleminde bu kurallar otomatik olarak uygulanır.
 
 ## Kullanıcı İstekleri — Otomatik Yanıt

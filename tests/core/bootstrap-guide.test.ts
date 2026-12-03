@@ -207,3 +207,15 @@ describe("getBootstrap — ilk cagri adla gelirse oz kaybolmaz", () => {
 		expect(second.embedded_skills).toBeUndefined();
 	});
 });
+
+describe("moduleDirFromStack", () => {
+	it("ESM yigin satirindaki file:// adresinden dizini cikarir", () => {
+		const { moduleDirFromStack } = require("../../src/core/skill-guide");
+		const stack =
+			"Error\n    at candidateSkillRoots (file:///opt/pkg%20x/dist/core/skill-guide.js:40:15)";
+		expect(moduleDirFromStack(stack)).toBe("/opt/pkg x/dist/core");
+		expect(
+			moduleDirFromStack("Error\n    at x (/a/b/skill-guide.ts:1:1)"),
+		).toBeUndefined();
+	});
+});
