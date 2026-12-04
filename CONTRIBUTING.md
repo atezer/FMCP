@@ -53,6 +53,16 @@ tests/
 
 CI `npm run check:versions` ile tutarliligi denetler. Eklenti manifestlerindeki `version` alani sabitleyicidir: degismezse eklenti kullanicilari yeni skill ve komutlari almaz.
 
+## npm Yayini
+
+Yayin GitHub Actions ile yapilir (`.github/workflows/publish.yml`); hicbir yerde npm token'i tutulmaz (npm "trusted publishing").
+
+1. Surum damgali degisiklik `main`'e girdikten sonra GitHub'da bir Release yayinla. Etiket `v<package.json surumu>` olmali (ornek: `gh release create v1.2.3 --target main --title "v1.2.3" --notes "CHANGELOG.md"`).
+2. Is akisi tip denetimi, testler, build, `dist/` esitligi, surum damgalari ve guvenlik denetiminden gecerse paketi npm'e yukler. Etiket surumle uyusmuyorsa ya da surum npm'de zaten varsa durur.
+3. Yuklemeden denemek icin: Actions > "Publish to npm" > Run workflow (`dry_run` isaretli).
+
+Tek seferlik kurulum (paket sahibi): npmjs.com > paket > Settings > Trusted Publisher > GitHub Actions; owner `atezer`, repository `FMCP`, workflow `publish.yml`, environment bos.
+
 ## Testing
 
 ```bash
