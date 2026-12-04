@@ -172,6 +172,7 @@ export declare class PluginBridgeConnector {
         includeTypography?: boolean;
         includeCodeReady?: boolean;
         outputHint?: "react" | "tailwind";
+        deepRead?: boolean;
     }): Promise<PluginDocumentStructure>;
     getNodeContext(nodeId: string, depth?: number, verbosity?: string, opts?: {
         excludeScreenshot?: boolean;
@@ -180,6 +181,7 @@ export declare class PluginBridgeConnector {
         includeTypography?: boolean;
         includeCodeReady?: boolean;
         outputHint?: "react" | "tailwind";
+        deepRead?: boolean;
     }): Promise<PluginDocumentStructure>;
     getLocalStyles(verbosity?: string): Promise<PluginStylesPayload>;
     getConsoleLogs(limit?: number): Promise<{

@@ -442,7 +442,7 @@
     window.__figmaFileName = null;
     // v1.8.0+: Plugin version reported in WebSocket "ready" handshake.
     // Keep in sync with package.json, src/core/version.ts, f-mcp-plugin/code.js.
-    var FMCP_PLUGIN_VERSION = '1.10.2';
+    var FMCP_PLUGIN_VERSION = '1.10.3';
 
     // v1.9.2+ Startup log — Figma plugin iframe'de yeni kod yüklendiğini doğrulamak için.
     // Console'da bu log görünüyorsa plugin güncel. Görünmüyorsa iframe eski kopyayı tutuyor
@@ -927,6 +927,7 @@
             if (isExpired) {
               updateTokenUI(false, null, expiresAt);
               // Auto-delete expired token
+              tokenWriteStarted();
               parent.postMessage({ pluginMessage: { type: 'DELETE_TOKEN' } }, '*');
               if (tokenEl) tokenEl.value = '';
             } else {
@@ -954,10 +955,12 @@
           break;
 
         case 'TOKEN_SAVED':
+          tokenWriteAcked();
           console.log('[F-MCP] Token saved to clientStorage: ' + (msg.success ? 'OK' : 'FAIL'));
           break;
 
         case 'TOKEN_DELETED':
+          tokenWriteAcked();
           console.log('[F-MCP] Token deleted from clientStorage');
           break;
 
@@ -975,7 +978,16 @@
 
         case 'COMPONENT_ERROR':
           var req2 = window.__figmaComponentRequests.get(msg.requestId);
-          if (req2) { req2.reject(new Error(msg.error)); window.__figmaComponentRequests.delete(msg.requestId); }
+          if (req2) {
+            var cerr = new Error(msg.error);
+            // structured network-failure fields travel with the Error (same four as every failed read reply)
+            if (msg.networkStalled === true) cerr.networkStalled = true;
+            if (typeof msg.api === 'string') cerr.api = msg.api;
+            if (typeof msg.waitedMs === 'number') cerr.waitedMs = msg.waitedMs;
+            if (typeof msg.restFallback === 'string') cerr.restFallback = msg.restFallback;
+            req2.reject(cerr);
+            window.__figmaComponentRequests.delete(msg.requestId);
+          }
           break;
 
         case 'ERROR':
@@ -1091,7 +1103,14 @@
               });
               reqShot.resolve(shotOut);
             } else {
-              reqShot.resolve({ success: false, error: msg.error || 'Unknown error' });
+              // Same failure shape as handleResult: every field of the failure (networkStalled, api, waitedMs, ...) is forwarded.
+              var shotFail = { success: false };
+              for (var shotKey in msg) {
+                if (Object.prototype.hasOwnProperty.call(msg, shotKey) && shotKey !== 'type' && shotKey !== 'requestId') shotFail[shotKey] = msg[shotKey];
+              }
+              shotFail.success = false;
+              shotFail.error = msg.error || 'Unknown error';
+              reqShot.resolve(shotFail);
             }
             window.__figmaPendingRequests.delete(msg.requestId);
           }
@@ -1181,25 +1200,27 @@
       }
     };
 
-    window.getDocumentStructure = (depth, verbosity, includeLayout, includeVisual, includeTypography, includeCodeReady, outputHint) => {
+    window.getDocumentStructure = (depth, verbosity, includeLayout, includeVisual, includeTypography, includeCodeReady, outputHint, deepRead) => {
       var payload = { depth: depth != null ? depth : 1, verbosity: verbosity || 'summary' }; // keeps depth=0
       if (includeLayout !== undefined) payload.includeLayout = !!includeLayout;
       if (includeVisual !== undefined) payload.includeVisual = !!includeVisual;
       if (includeTypography !== undefined) payload.includeTypography = !!includeTypography;
       if (includeCodeReady !== undefined) payload.includeCodeReady = !!includeCodeReady;
       if (outputHint !== undefined && outputHint != null) payload.outputHint = outputHint;
+      if (deepRead === true) payload.deepRead = true;
       return window.sendPluginCommand('GET_DOCUMENT_STRUCTURE', payload, 90000).then(function(r) {
         if (r && r.success === false) return r;
         return r && r.data !== undefined ? r.data : r;
       });
     };
-    window.getNodeContext = (nodeId, depth, verbosity, includeLayout, includeVisual, includeTypography, includeCodeReady, outputHint) => {
+    window.getNodeContext = (nodeId, depth, verbosity, includeLayout, includeVisual, includeTypography, includeCodeReady, outputHint, deepRead) => {
       var payload = { nodeId: nodeId, depth: depth != null ? depth : 2, verbosity: verbosity || 'standard' }; // keeps depth=0
       if (includeLayout !== undefined) payload.includeLayout = !!includeLayout;
       if (includeVisual !== undefined) payload.includeVisual = !!includeVisual;
       if (includeTypography !== undefined) payload.includeTypography = !!includeTypography;
       if (includeCodeReady !== undefined) payload.includeCodeReady = !!includeCodeReady;
       if (outputHint !== undefined && outputHint != null) payload.outputHint = outputHint;
+      if (deepRead === true) payload.deepRead = true;
       return window.sendPluginCommand('GET_NODE_CONTEXT', payload, 90000).then(function(r) {
         if (r && r.success === false) return r;
         return r && r.data !== undefined ? r.data : r;
@@ -1249,6 +1270,17 @@
     // The bridge closes a socket (and fails every request on it) above 100 MiB: answer with a structured
     // refusal instead. Counted in characters (a conservative stand-in for bytes of the ASCII-heavy payloads).
     var FMCP_WS_MAX_CHARS = 90 * 1024 * 1024;
+    // Error reply of a request that threw. The text is unchanged; the structured network fields the
+    // plugin attached to the error (networkStalled, api, waitedMs, restFallback) travel as optional
+    // top-level fields so the bridge can classify without matching on text.
+    function fmcpErrorBody(id, err) {
+      var body = { id: id, error: (err && err.message) || String(err) };
+      var keys = ['networkStalled', 'api', 'waitedMs', 'restFallback'];
+      for (var i = 0; i < keys.length; i++) {
+        if (err && typeof err === 'object' && err[keys[i]] !== undefined) body[keys[i]] = err[keys[i]];
+      }
+      return JSON.stringify(body);
+    }
     function fmcpEncodeResponse(id, result) {
       var text = JSON.stringify({ id: id, result: result });
       if (text.length > FMCP_WS_MAX_CHARS) {
@@ -1469,13 +1501,19 @@
     var __tokenSent = null; // { kind: 'saved'|'cleared', n }
 
     // Which bridge INSTANCE a socket belongs to: port + bridge version + name + a per-port generation that
-    // advances whenever a socket on that port closed before any welcome (the bridge was gone). The welcome
-    // carries no instance id, so this is the best identity a plugin can build. A token is only ever
-    // cleared on an instance this session previously SENT a token to.
+    // advances whenever a socket on that port closed before any welcome (the bridge was gone). A bridge
+    // >= 1.10.3 sends a per-process `bridgeInstanceId` in its welcome: that id IS the identity (it changes
+    // exactly when the process does). The port|version|name|generation guess is only the fallback for an
+    // older bridge. A token is only ever cleared on an instance this session previously SENT a token to.
     var __portGen = {};
     var __wsIdentity = new Map();   // ws -> identity
     var __tokenSentTo = {};         // identity -> true while we believe the bridge holds a token from us
-    function bridgeIdentity(port, version, name) {
+    function normalizeInstanceId(v) {
+      return (typeof v === 'string' && v.length >= 8 && v.length <= 80) ? v : null;
+    }
+    function bridgeIdentity(port, version, name, instanceId) {
+      var inst = normalizeInstanceId(instanceId);
+      if (inst) return 'inst|' + inst;
       return port + '|' + (version || '') + '|' + name + '|' + (__portGen[port] || 0);
     }
     function bumpPortGen(port) { __portGen[port] = (__portGen[port] || 0) + 1; }
@@ -1532,6 +1570,28 @@
 
     var __tokenWaiters = [];   // { ws, timer }
 
+    // SAVE_TOKEN / DELETE_TOKEN sent to code.js and not yet acknowledged (TOKEN_SAVED / TOKEN_DELETED).
+    // The deadline keeps a lost acknowledgement from blocking adoption of other windows' changes forever.
+    var TOKEN_WRITE_MAX_WAIT_MS = 5000;
+    var __tokenWrites = { n: 0, until: 0 };
+    // Counts every write ever started. Each GET_TOKEN remembers the count at send time (FIFO, answers come
+    // back in order): an answer older than a write that started after it is stale even once that write
+    // has been acknowledged.
+    var __tokenWriteEpoch = 0;
+    var __tokenGetEpochs = [];
+    function tokenWriteStarted() {
+      __tokenWriteEpoch++;
+      __tokenWrites.n++;
+      __tokenWrites.until = Date.now() + TOKEN_WRITE_MAX_WAIT_MS;
+    }
+    function tokenWriteAcked() {
+      if (__tokenWrites.n > 0) __tokenWrites.n--;
+      if (__tokenWrites.n === 0) __tokenWrites.until = 0;
+    }
+    function tokenWriteInFlight() {
+      return __tokenWrites.n > 0 && Date.now() < __tokenWrites.until;
+    }
+
     // Called on every welcome. NOTHING is sent before figma.clientStorage was re-read: another plugin
     // window may have cleared or replaced the token meanwhile, and our memory must never overwrite
     // a newer token (or wipe a server-side one). If storage is unreachable, memory is used after 1.5 s.
@@ -1541,7 +1601,10 @@
       var waiter = { ws: ws, timer: null };
       __tokenWaiters.push(waiter);
       waiter.timer = setTimeout(function() { flushTokenWaiter(waiter); }, 1500);
-      try { parent.postMessage({ pluginMessage: { type: 'GET_TOKEN' } }, '*'); } catch (e) { flushTokenWaiter(waiter); }
+      try {
+        parent.postMessage({ pluginMessage: { type: 'GET_TOKEN' } }, '*');
+        __tokenGetEpochs.push(__tokenWriteEpoch);
+      } catch (e) { flushTokenWaiter(waiter); }
     }
 
     function flushTokenWaiter(waiter) {
@@ -1559,6 +1622,19 @@
 
     // Authoritative stored token (answer to GET_TOKEN): adopt what another window did.
     function onTokenCurrent(msg) {
+      var askedAtEpoch = __tokenGetEpochs.length > 0 ? __tokenGetEpochs.shift() : __tokenWriteEpoch;
+      if (askedAtEpoch < __tokenWriteEpoch) {
+        // A save/delete started after this answer was requested (and may already be acknowledged): stale.
+        flushTokenWaiters();
+        return;
+      }
+      if (tokenWriteInFlight()) {
+        // A save/delete of OURS has not been acknowledged yet: this answer may predate it. Memory is the
+        // newest truth now, so do not adopt the stale stored value (it would revive a deleted token or
+        // overwrite a new one). Waiters still get memory.
+        flushTokenWaiters();
+        return;
+      }
       var stored = msg && msg.token ? msg.token : null;
       if (stored && msg.expiresAt > 0 && msg.expiresAt < Date.now()) stored = null; // expired: not a token to adopt
       if (!stored && __fmcpCurrentToken && !__replacingToken) {
@@ -1643,6 +1719,7 @@
             // yoksa reconnect'te welcome handler eskisini yenisinin üstüne yazar.
             window.__pendingRestoreToken = null;
             // Save to Figma clientStorage (persists across plugin close/reopen)
+            tokenWriteStarted();
             parent.postMessage({ pluginMessage: { type: 'SAVE_TOKEN', token: token, expiresAt: expiresAt } }, '*');
             // Send to EVERY open bridge (primary + extras); later connections get it at welcome
             __fmcpCurrentToken = token;
@@ -1682,6 +1759,7 @@
           // Silinen token reconnect'te geri gelmesin
           window.__pendingRestoreToken = null;
           // Delete from Figma clientStorage
+          tokenWriteStarted();
           parent.postMessage({ pluginMessage: { type: 'DELETE_TOKEN' } }, '*');
           // Clear on EVERY open bridge; bridges that connect later get clearToken at welcome
           __fmcpCurrentToken = null;
@@ -1775,8 +1853,14 @@
     var __stableTimers = {};   // port -> timer that fires once a connection proved stable
     var __retryTimers = {};
     var __sharedPorts = {};    // port -> true when we think another window holds our file
+    // WebSocket close code a bridge >= 1.10.3 uses when it drops the OLD connection of a file because a NEW
+    // one for the same file arrived. Same number as BRIDGE_CLOSE_REPLACED in src/core/plugin-bridge-server.ts
+    // (a test keeps the two equal).
+    var FMCP_CLOSE_REPLACED = 4001;
+    var __portCloseAware = {}; // port -> true when that bridge reports WHY it closes (it sent bridgeInstanceId)
 
-    function noteWelcomed(port) {
+    function noteWelcomed(port, closeAware) {
+      __portCloseAware[port] = closeAware === true;
       if (__stableTimers[port]) clearTimeout(__stableTimers[port]);
       __stableTimers[port] = setTimeout(function() {
         __stableTimers[port] = null;
@@ -1786,13 +1870,37 @@
     }
 
     // A welcomed connection closed. Returns true when it died young and a backed-off retry was scheduled.
-    function noteDropped(port) {
+    // `closeCode` is the WebSocket close code of that connection. The "another window" note follows the
+    // bridge's own reason when it reports one (closeAware: code FMCP_CLOSE_REPLACED); the "died young twice"
+    // guess is only for an older bridge that cannot say why it closed.
+    function noteDropped(port, closeCode) {
+      // The bridge's own reason wins over the connection's age: a long-lived connection replaced by a newer
+      // window of the same file (4001) must also show the note and back off, or the two windows would
+      // take the file back from each other in a loop.
+      if (__portCloseAware[port] === true && closeCode === FMCP_CLOSE_REPLACED) {
+        if (__stableTimers[port]) { clearTimeout(__stableTimers[port]); __stableTimers[port] = null; }
+        __sharedPorts[port] = true;
+        var rn = Math.max(1, (__shortLived[port] || 0) + 1);
+        __shortLived[port] = rn;
+        scheduleBackoffRetry(port, rn);
+        return true;
+      }
       if (!__stableTimers[port]) return false;
       clearTimeout(__stableTimers[port]);
       __stableTimers[port] = null;
       var n = (__shortLived[port] || 0) + 1;
       __shortLived[port] = n;
-      if (n >= 2) __sharedPorts[port] = true;
+      if (__portCloseAware[port] === true) {
+        if (closeCode === FMCP_CLOSE_REPLACED) __sharedPorts[port] = true;
+        else delete __sharedPorts[port];
+      } else if (n >= 2) {
+        __sharedPorts[port] = true;
+      }
+      scheduleBackoffRetry(port, n);
+      return true;
+    }
+
+    function scheduleBackoffRetry(port, n) {
       var delay = Math.min(MCP_BACKOFF_MAX_MS, MCP_BACKOFF_BASE_MS * Math.pow(2, n - 1));
       delay = Math.round(delay * (0.8 + Math.random() * 0.4));
       __backoff[port] = true;
@@ -1802,14 +1910,13 @@
         delete __backoff[port];
         sweepPorts();
       }, delay);
-      return true;
     }
 
     function resetBackoff() {
       var k;
       for (k in __stableTimers) { if (__stableTimers[k]) clearTimeout(__stableTimers[k]); }
       for (k in __retryTimers) { if (__retryTimers[k]) clearTimeout(__retryTimers[k]); }
-      __stableTimers = {}; __retryTimers = {}; __backoff = {}; __shortLived = {}; __sharedPorts = {};
+      __stableTimers = {}; __retryTimers = {}; __backoff = {}; __shortLived = {}; __sharedPorts = {}; __portCloseAware = {};
     }
 
     // ---- Preferences (figma.clientStorage via code.js; localStorage kept as best-effort fallback) ----
@@ -2034,9 +2141,10 @@
                 status: 'ready',
                 primary: true
               });
-              noteWelcomed(mcpConnectedPort);
+              var bInst = normalizeInstanceId(msg.bridgeInstanceId);
+              noteWelcomed(mcpConnectedPort, !!bInst);
               // Give this bridge the right token state (after re-reading storage; see syncTokenToBridge)
-              syncTokenToBridge(currentWs, mcpConnectedPort, bridgeIdentity(mcpConnectedPort, bVer, bName));
+              syncTokenToBridge(currentWs, mcpConnectedPort, bridgeIdentity(mcpConnectedPort, bVer, bName, bInst));
               renderConnections();
               // v1.9.1+: Server'dan gelen bridge listesi: hemen bağlan (tarama zaten
               // geri kalan portları periyodik olarak yoklar).
@@ -2207,10 +2315,10 @@
                 return window.setInstanceProperties(params.nodeId, params.properties);
               }
               if (method === 'getDocumentStructure') {
-                return window.getDocumentStructure(params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
+                return window.getDocumentStructure(params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint, params.deepRead);
               }
               if (method === 'getNodeContext') {
-                return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
+                return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint, params.deepRead);
               }
               if (method === 'getLocalStyles') {
                 return window.getLocalStyles(params.verbosity);
@@ -2284,18 +2392,18 @@
                 return;
               }
               try {
-                wsRef.send(JSON.stringify({ id: id, error: err.message || String(err) }));
+                wsRef.send(fmcpErrorBody(id, err));
               } catch (sendErr) {
                 console.error('[F-MCP] Could not send error for ' + id + ':', sendErr);
               }
             });
           } catch (e) {
             if (mcpBridgeWs && mcpBridgeWs.readyState === 1 && msg && msg.id) {
-              try { mcpBridgeWs.send(JSON.stringify({ id: msg.id, error: e.message || String(e) })); } catch (_) {}
+              try { mcpBridgeWs.send(fmcpErrorBody(msg.id, e)); } catch (_) {}
             }
           }
         };
-        mcpBridgeWs.onclose = function() {
+        mcpBridgeWs.onclose = function(closeEvent) {
           __wsIdentity.delete(currentWs); // a closed socket never needs its identity again (the Map must not grow)
           // Stale-socket guard İLK sırada olmalı: eski socket'in geç gelen
           // onclose'u yeni bağlantının keepalive'ını ve map kaydını silmemeli.
@@ -2319,7 +2427,7 @@
           mcpWrongServer = false;
           if (mcpHandshakeTimer) { clearTimeout(mcpHandshakeTimer); mcpHandshakeTimer = null; }
           onSocketSettled();
-          if (primaryWasReady && !noteDropped(closedPort)) sweepSoon();
+          if (primaryWasReady && !noteDropped(closedPort, closeEvent && closeEvent.code)) sweepSoon();
           else if (primaryWasReady) renderConnections();
         };
         mcpBridgeWs.onerror = function() {
@@ -2386,9 +2494,10 @@
                 status: 'ready',
                 primary: false
               });
-              noteWelcomed(connPort);
+              var extraInst = normalizeInstanceId(msg.bridgeInstanceId);
+              noteWelcomed(connPort, !!extraInst);
               // Token state (per-connection, after re-reading storage; see syncTokenToBridge)
-              syncTokenToBridge(ws, connPort, bridgeIdentity(connPort, extraVer, extraName));
+              syncTokenToBridge(ws, connPort, bridgeIdentity(connPort, extraVer, extraName, extraInst));
               renderConnections();
               // Keepalive başlat (tekrar welcome gelirse önceki interval'i temizle;
               // ws açık değilse interval kendini durdurur — orphan interval kalmaz)
@@ -2446,8 +2555,8 @@
               if (method === 'captureScreenshot') return window.captureScreenshot(params.nodeId, params.options);
               if (method === 'batchExportNodes') return window.batchExportNodes(params.nodeIds, params.format, params.scale, params.svgOutlineText, params.svgIncludeId, params.svgSimplifyStroke);
               if (method === 'setInstanceProperties') return window.setInstanceProperties(params.nodeId, params.properties);
-              if (method === 'getDocumentStructure') return window.getDocumentStructure(params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
-              if (method === 'getNodeContext') return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint);
+              if (method === 'getDocumentStructure') return window.getDocumentStructure(params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint, params.deepRead);
+              if (method === 'getNodeContext') return window.getNodeContext(params.nodeId, params.depth, params.verbosity, params.includeLayout, params.includeVisual, params.includeTypography, params.includeCodeReady, params.outputHint, params.deepRead);
               if (method === 'getLocalStyles') return window.getLocalStyles(params.verbosity);
               if (method === 'getConsoleLogs') return window.getConsoleLogs(params.limit);
               if (method === 'getNodeJson') return window.getNodeJson(params);
@@ -2506,19 +2615,19 @@
                 return;
               }
               try {
-                wsRef.send(JSON.stringify({ id: id, error: err.message || String(err) }));
+                wsRef.send(fmcpErrorBody(id, err));
               } catch (sendErr) {
                 console.error('[F-MCP] Could not send error for ' + id + ':', sendErr);
               }
             });
           } catch (e) {
             if (ws && ws.readyState === 1 && msg && msg.id) {
-              try { ws.send(JSON.stringify({ id: msg.id, error: e.message || String(e) })); } catch (_) {}
+              try { ws.send(fmcpErrorBody(msg.id, e)); } catch (_) {}
             }
           }
         };
 
-        ws.onclose = function() {
+        ws.onclose = function(closeEvent) {
           __wsIdentity.delete(ws);
           if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
           if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
@@ -2532,7 +2641,7 @@
           if (!handshakeOk) bumpPortGen(port); // closed before any welcome: a later answer is a new instance
           if (pendingPorts[port] === ws) delete pendingPorts[port];
           onSocketSettled();
-          if (wasReady && !noteDropped(delKey)) sweepSoon();
+          if (wasReady && !noteDropped(delKey, closeEvent && closeEvent.code)) sweepSoon();
           else if (wasReady) renderConnections();
           console.log('[F-MCP] Extra port disconnected: ' + delKey);
         };

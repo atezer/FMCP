@@ -243,6 +243,8 @@ export class PluginBridgeConnector {
             params.includeCodeReady = opts.includeCodeReady;
         if (opts?.outputHint !== undefined)
             params.outputHint = opts.outputHint;
+        if (opts?.deepRead === true)
+            params.deepRead = true;
         return this.bridge.request("getDocumentStructure", params, this.fileKey);
     }
     async getNodeContext(nodeId, depth, verbosity, opts) {
@@ -265,6 +267,8 @@ export class PluginBridgeConnector {
             params.includeCodeReady = opts.includeCodeReady;
         if (opts?.outputHint !== undefined)
             params.outputHint = opts.outputHint;
+        if (opts?.deepRead === true)
+            params.deepRead = true;
         return this.bridge.request("getNodeContext", params, this.fileKey);
     }
     async getLocalStyles(verbosity) {

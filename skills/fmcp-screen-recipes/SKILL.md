@@ -32,6 +32,23 @@ outputs:
 
 # FMCP Screen Recipes — Fast Path Cookbook
 
+<!-- EMBEDDED:START -->
+## Öz
+Yalnız Fast Path koşulları sağlanınca. Beş mega-adım, her birinden sonra tek satır Türkçe ara rapor:
+
+- M1 keşif (tek execute): koleksiyon ve modlar, kritik boşluk token'ları, metin stili rol haritası.
+- M2 iskelet (tek execute): cihaz boyutunda VERTICAL ana çerçeve (padding ve gap 0, arka plan bağlı), Light ve platform boyut modu, içinde FILL "Content Body" (padding ve gap token'lı). Gezinme çubukları ana çerçeveye, gerisi Content Body'ye.
+- M3: execute başına 3–4 bileşen, her birinden sonra `figma_scan_ds_compliance`.
+- M4 Dark yalnız istendiyse: klonla, renk koleksiyonuna Dark modu ver.
+- M5: `figma_scan_ds_compliance` + `figma_validate_screen(minScore=80)`; iki skor ve kapsama yüzdelerini raporla.
+- Rol haritası: TEXT düğümlerinin `textStyleId`'si → `getStyleByIdAsync` → rol (display, title, body, caption, button) + font ailesi. Sayfa boşsa geçici bir DS instance koy, sonra sil. Sonra `setTextStyleIdAsync(roleMap[rol].id)`.
+- `setProperties` ile yalnız tarifte istenenler; gerisi varsayılan. Token adını `endsWith("/" + sonek)` ile eşle.
+- Bileşen yoksa: canlı listeleme → `figma_rest_api` → token'a bağlı primitive → dur, söyle.
+- Referanstan yalnız metin ve adet al.
+
+Tam metin: figma_get_status({includeGuide:"fmcp-screen-recipes"})
+<!-- EMBEDDED:END -->
+
 > **Kullanım (v3.1+):** `fmcp-screen-orchestrator` Adım 0.5 Fast Path 5/5 match olduğunda çağrılır. Bağımsız giriş noktası değil. Adım 1.6 (Text Style Resolution) canonical kopyası burada — orchestrator buraya referans verir, kod duplicate etmez.
 
 ## Ne Zaman Kullanılır

@@ -68,6 +68,7 @@ The plugin can be running in several files at once; each one connects separately
 | `FIGMA_MCP_AUDIT_LOG_PATH` | — | Write an audit log of tool calls |
 | `FMCP_REQUIRE_TARGET` | on | `0` disables the "write needs a target when several files are open" rule |
 | `FMCP_POST_SCAN_MODE` | `warn` | `block` makes post-execute DS violations blocking |
+| `FMCP_BOOTSTRAP` | `essentials` | What the first `figma_get_status` carries: `essentials` (8 rules + skill essentials, ≈9.9K chars), `lean` (rules only, ≈1.8K), `full` (full text of the five core skills, ≈111K — larger than the ≈60K first answer before 1.10.3). Any mode can fetch more with `figma_get_status({includeGuide})` |
 | `FMCP_BRIDGE_ALLOW_ANY_ORIGIN` | off | `1` disables the WebSocket origin check (escape hatch only) |
 | `FIGMA_REST_TOKEN` | — | Optional; only for the REST tools (`figma_rest_api`, version history) |
 

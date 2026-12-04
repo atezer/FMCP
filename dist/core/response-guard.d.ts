@@ -38,7 +38,7 @@ export interface TruncateResult {
 }
 /** What truncatePluginResponse removed — feeds the `_page` marker. */
 export interface PluginGuardInfo {
-    /** "prune-1".."prune-4" (node tree stages) or "generic". */
+    /** "prune-1".."prune-4" (node tree stages), "depth-cut" (whole levels cut off the bottom) or "generic". */
     stage: string;
     /** Field names removed from nodes (e.g. boundVariables). Empty when none. */
     droppedFields: string[];
@@ -53,6 +53,12 @@ export interface PluginGuardInfo {
     childIdsOmitted: number;
     /** Items/strings/objects cut by generic truncation. */
     genericItemsRemoved?: number;
+    /** Stage "depth-cut": the tree was cut at this node level (root = 1) ... */
+    depthCutAt?: number;
+    /** ... and this many nodes were removed by that cut (their ids stay in _childrenTruncated). */
+    depthCutNodes?: number;
+    /** Stage "generic" on a node tree: node levels left after generic truncation (the tree collapsed to this many). */
+    depthCollapsedTo?: number;
 }
 /** Max pruned-child ids kept per parent node / in the whole tree. */
 export declare const CHILD_IDS_PER_NODE_CAP = 200;

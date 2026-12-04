@@ -21,6 +21,24 @@ required_inputs:
 
 # FMCP Screen Orchestrator
 
+<!-- EMBEDDED:START -->
+## Öz
+Akış: DS kimliği → canlı keşif → Fast Path ya da tam akış → kurulum → doğrulama.
+
+- DS kimliği: kayıt (`active-ds.md`/`registry.local.md`) varsa tek kaynak. Yoksa sormadan keşfet: `figma_list_connected_files` → `figma_get_library_variables` → `figma_search_assets` (currentPageOnly=false) → `figma_get_design_system_summary`. Hepsi boşsa BİR kez "Hangi DS?" diye sor, kaydet. Kayıt doluyken URL ya da fileKey sorma.
+- Bileşen keşfi: `figma_enumerate_published_components(libraryFileKey, filter)`; büyük kütüphanede ad filtresi zorunlu ("button", "input"). Kütüphane dosyası açıksa `figma_enumerate_library_components`. REST token yoksa `figma_set_rest_token` öner.
+- Sorma, uygula ve özette bildir: iOS ya da mobil → iPhone 17; Android → Android Compact; tablet → iPad Pro 11; tema yoksa tek Light çerçeve (Dark'ı Figma mod önizler, istenmedikçe kopya üretme).
+- Onay yalnız: yıkıcı işlem, yeni ekran kurmadan önce tek seferlik özet, 3. doğrulama hatasından sonra yeniden kurma. İstenen kütüphane kayıttakinden farklıysa hangisi diye sor.
+- Fast Path: tek ekran + standart tip (login, payment, profile, list, detail, form, onboarding, dashboard, settings) + DS aktif + platform belli + prototip yok → fmcp-screen-recipes; değilse generate-figma-screen.
+- Yedek sırası: DS instance → yakın varyant → token'a bağlı primitive (meşru) → ham şekil = ihlal, dur.
+- Birden çok kütüphaneden bileşen kullanacaksan hepsinin Assets'te etkin olduğunu onaylat. "Could not find a published component" → `sourceLibrary`'yi etkinleştirmesini iste, başka yerde arama.
+- Görselden yalnız yapı al; renk, font, ölçü DS'ten.
+- `Figma:*` önekli resmi MCP araçlarını çağırma.
+- Bitiş: `figma_scan_ds_compliance` (eşik 85) ve `figma_validate_screen(nodeId, minScore=80)`; altındaysa düzelt, 3 başarısızlıkta yeniden kurma onayı al. Türkçe, metrikli rapor.
+
+Tam metin: figma_get_status({includeGuide:"fmcp-screen-orchestrator"})
+<!-- EMBEDDED:END -->
+
 ## Essentials
 
 ### Ortak Protokol

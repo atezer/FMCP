@@ -50,7 +50,7 @@ export interface TruncateResult {
 
 /** What truncatePluginResponse removed — feeds the `_page` marker. */
 export interface PluginGuardInfo {
-	/** "prune-1".."prune-4" (node tree stages) or "generic". */
+	/** "prune-1".."prune-4" (node tree stages), "depth-cut" (whole levels cut off the bottom) or "generic". */
 	stage: string;
 	/** Field names removed from nodes (e.g. boundVariables). Empty when none. */
 	droppedFields: string[];
@@ -65,6 +65,12 @@ export interface PluginGuardInfo {
 	childIdsOmitted: number;
 	/** Items/strings/objects cut by generic truncation. */
 	genericItemsRemoved?: number;
+	/** Stage "depth-cut": the tree was cut at this node level (root = 1) ... */
+	depthCutAt?: number;
+	/** ... and this many nodes were removed by that cut (their ids stay in _childrenTruncated). */
+	depthCutNodes?: number;
+	/** Stage "generic" on a node tree: node levels left after generic truncation (the tree collapsed to this many). */
+	depthCollapsedTo?: number;
 }
 
 /** Max pruned-child ids kept per parent node / in the whole tree. */
@@ -561,26 +567,12 @@ export function truncatePluginResponse(
 	// Resolve the root node(s) — envelope-aware. Only real node trees are pruned:
 	// pruning a non-node root (e.g. {success, contract} or {image:{base64}}) at
 	// stage 4 would delete every field and return {} (v1.9.16 fix).
-	const cloneObj = clone as Record<string, unknown>;
-	const dataField = cloneObj.data as Record<string, unknown> | undefined;
-	const candidates: PluginNode[] = [];
-	if (isNodeLike(dataField?.document))
-		candidates.push(dataField?.document as PluginNode);
-	if (isNodeLike(dataField?.node))
-		candidates.push(dataField?.node as PluginNode);
-	if (isNodeLike(cloneObj.document))
-		candidates.push(cloneObj.document as PluginNode);
-	if (isNodeLike(cloneObj.node)) candidates.push(cloneObj.node as PluginNode);
-	if (
-		candidates.length === 0 &&
-		isNodeLike(clone) &&
-		Array.isArray(cloneObj.children)
-	) {
-		candidates.push(clone as PluginNode);
-	}
+	let cloneObj = clone as Record<string, unknown>;
+	let candidates: PluginNode[] = resolveNodeRoots(clone);
 
 	// Try progressive node-tree stages
 	const stats = newPruneStats(maxKB);
+	let depthCut: { at: number; nodes: number } | undefined;
 	let totalNodes = 0;
 	for (const root of candidates) totalNodes += countNodes(root);
 	const buildInfo = (stage: string, generic?: number): PluginGuardInfo => {
@@ -595,6 +587,8 @@ export function truncatePluginResponse(
 			prunedChildIds: stats.prunedChildIds,
 			childIdsOmitted: stats.idsOmitted,
 			genericItemsRemoved: generic,
+			depthCutAt: depthCut?.at,
+			depthCutNodes: depthCut?.nodes,
 		};
 	};
 	for (let stage = 1; candidates.length > 0 && stage <= 4; stage++) {
@@ -621,6 +615,48 @@ export function truncatePluginResponse(
 		}
 	}
 
+	// Depth cut (v1.10.3): stages 1-4 still overshoot maxKB, so cut whole levels off the bottom
+	// instead of letting generic truncation flatten every array below ~3 levels. The deepest cut
+	// that fits wins; the cut children stay listed by id in _childrenTruncated.
+	if (candidates.length > 0) {
+		const snapshot = JSON.stringify(clone);
+		const levels = treeLevels(candidates);
+		for (let at = levels - 1; at >= 1; at--) {
+			const trial = JSON.parse(snapshot) as unknown;
+			const trialRoots = resolveNodeRoots(trial);
+			const trialStats = {
+				...stats,
+				prunedChildIds: [...stats.prunedChildIds],
+			};
+			const cutNodes = cutChildrenAtLevel(trialRoots, at, trialStats);
+			const sizeKB = calculateSizeKB(trial);
+			if (sizeKB > maxKB) continue;
+			clone = trial;
+			cloneObj = trial as Record<string, unknown>;
+			candidates = trialRoots;
+			stats.childrenPruned = trialStats.childrenPruned;
+			stats.idsKept = trialStats.idsKept;
+			stats.idsOmitted = trialStats.idsOmitted;
+			stats.idBytes = trialStats.idBytes;
+			stats.prunedChildIds = trialStats.prunedChildIds;
+			depthCut = { at, nodes: cutNodes };
+			cloneObj._responseGuard = {
+				originalSizeKB: Math.round(originalSizeKB * 10) / 10,
+				truncatedSizeKB: Math.round(sizeKB * 10) / 10,
+				strategy: "plugin-depth-cut",
+				tool: toolName,
+			};
+			return {
+				data: clone,
+				originalSizeKB,
+				truncatedSizeKB: sizeKB,
+				wasTruncated: true,
+				itemsRemoved: 0,
+				guardInfo: buildInfo("depth-cut"),
+			};
+		}
+	}
+
 	// No node tree (or still too large): progressively tighter generic truncation
 	const generic = fitGeneric(clone, maxKB);
 	const strategy =
@@ -637,11 +673,150 @@ export function truncatePluginResponse(
 			tool: toolName,
 		};
 	}
+	const info = buildInfo("generic", generic.itemsRemoved);
+	if (candidates.length > 0) {
+		// generic truncation turns deep `children` arrays into "[Array: n items]" strings: say how far down it still reads
+		const left = treeLevels(resolveNodeRoots(generic.data));
+		if (left > 0 && left < treeLevels(candidates)) info.depthCollapsedTo = left;
+	}
 	return {
 		...generic,
 		originalSizeKB,
-		guardInfo: buildInfo("generic", generic.itemsRemoved),
+		guardInfo: info,
 	};
+}
+
+/** The root node(s) of a plugin payload — envelope-aware (see truncatePluginResponse). */
+function resolveNodeRoots(clone: unknown): PluginNode[] {
+	const out: PluginNode[] = [];
+	if (!clone || typeof clone !== "object") return out;
+	const obj = clone as Record<string, unknown>;
+	const dataField = obj.data as Record<string, unknown> | undefined;
+	if (isNodeLike(dataField?.document))
+		out.push(dataField?.document as PluginNode);
+	if (isNodeLike(dataField?.node)) out.push(dataField?.node as PluginNode);
+	if (isNodeLike(obj.document)) out.push(obj.document as PluginNode);
+	if (isNodeLike(obj.node)) out.push(obj.node as PluginNode);
+	if (out.length === 0 && isNodeLike(clone) && Array.isArray(obj.children))
+		out.push(clone as PluginNode);
+	return out;
+}
+
+/** Deepest node level over the roots (a root alone = 1; only `children` arrays count). */
+function treeLevels(roots: PluginNode[]): number {
+	const level = (n: PluginNode): number => {
+		if (!n || typeof n !== "object") return 0;
+		let deepest = 0;
+		if (Array.isArray(n.children))
+			for (const c of n.children) deepest = Math.max(deepest, level(c));
+		return 1 + deepest;
+	};
+	let max = 0;
+	for (const r of roots) max = Math.max(max, level(r));
+	return max;
+}
+
+/**
+ * Remove the children of every node at `level` (root = 1), keeping their ids under
+ * `_childrenTruncated: {count, ids, idsOmitted?}` (merged with a marker stage 1 left) within the
+ * per-node, total and byte id budgets. Returns how many nodes were removed.
+ */
+function cutChildrenAtLevel(
+	roots: PluginNode[],
+	level: number,
+	stats: PruneStats,
+): number {
+	// Pass 1: detach the children of every node at `level`, remembering their ids. The counters
+	// from stages 1-4 also count ids that sat in the subtrees being deleted here, so pass 2
+	// rebuilds them from the markers that are still in the tree.
+	const cuts: { node: PluginNode; removed: number; newIds: string[] }[] = [];
+	const collect = (node: PluginNode, at: number) => {
+		if (!node || typeof node !== "object" || !Array.isArray(node.children))
+			return;
+		if (at < level) {
+			for (const c of node.children) collect(c, at + 1);
+			return;
+		}
+		if (at > level || node.children.length === 0) return;
+		cuts.push({
+			node,
+			removed: node.children.length,
+			newIds: node.children
+				.map((c) => (c && typeof c === "object" ? c.id : undefined))
+				.filter((id): id is string => typeof id === "string"),
+		});
+		delete (node as { children?: unknown }).children;
+	};
+	for (const r of roots) collect(r, 1);
+	recountIdStats(roots, stats);
+
+	// Pass 3: list the cut children's ids within the per-node, total and byte budgets.
+	let removedTotal = 0;
+	for (const { node, removed, newIds } of cuts) {
+		const rec = node as Record<string, unknown>;
+		const prev = rec._childrenTruncated as
+			| { count?: number; ids?: string[]; idsOmitted?: number }
+			| undefined;
+		const prevIds = Array.isArray(prev?.ids) ? (prev?.ids as string[]) : [];
+		const prevCount = typeof prev?.count === "number" ? prev.count : 0;
+		const room = Math.max(
+			0,
+			Math.min(
+				CHILD_IDS_PER_NODE_CAP - prevIds.length,
+				CHILD_IDS_TOTAL_CAP - stats.idsKept,
+			),
+		);
+		const kept: string[] = [];
+		for (const id of newIds.slice(0, room)) {
+			if (stats.idBytes + id.length + 3 > stats.idByteBudget) break;
+			stats.idBytes += id.length + 3;
+			kept.push(id);
+		}
+		const ids = [...prevIds, ...kept];
+		const count = prevCount + removed;
+		const marker: Record<string, unknown> = { count, ids };
+		if (ids.length < count) marker.idsOmitted = count - ids.length;
+		rec._childrenTruncated = marker;
+		rec._childrenTruncatedCount = count;
+		stats.idsKept += kept.length;
+		removedTotal += removed;
+	}
+	recountIdStats(roots, stats);
+	return removedTotal;
+}
+
+/**
+ * Recompute the id counters (kept, bytes, omitted, sample) from the `_childrenTruncated`
+ * markers that are actually present in the trees, breadth-first like stage 1 wrote them.
+ */
+function recountIdStats(roots: PluginNode[], stats: PruneStats): void {
+	let kept = 0;
+	let bytes = 0;
+	let omitted = 0;
+	const sample: string[] = [];
+	const queue: PluginNode[] = [...roots];
+	for (let i = 0; i < queue.length; i++) {
+		const node = queue[i];
+		if (!node || typeof node !== "object") continue;
+		const m = (node as Record<string, unknown>)._childrenTruncated as
+			| { ids?: unknown; idsOmitted?: unknown }
+			| undefined;
+		if (m && typeof m === "object") {
+			const ids = Array.isArray(m.ids) ? (m.ids as string[]) : [];
+			kept += ids.length;
+			for (const id of ids) {
+				bytes += id.length + 3;
+				if (sample.length < 25) sample.push(id);
+			}
+			if (typeof m.idsOmitted === "number") omitted += m.idsOmitted;
+		}
+		if (Array.isArray(node.children))
+			for (const c of node.children) queue.push(c);
+	}
+	stats.idsKept = kept;
+	stats.idBytes = bytes;
+	stats.idsOmitted = omitted;
+	stats.prunedChildIds = sample;
 }
 
 /** True for objects that look like a Figma node (have a string `type`). */
@@ -699,6 +874,12 @@ function buildPageMarker(
 		if (info.childIdsOmitted > 0) page.childIdsOmitted = info.childIdsOmitted;
 		if (info.genericItemsRemoved !== undefined)
 			page.itemsRemoved = info.genericItemsRemoved;
+		if (info.depthCutAt !== undefined) {
+			page.depthCutAt = info.depthCutAt;
+			page.depthCutNodes = info.depthCutNodes;
+		}
+		if (info.depthCollapsedTo !== undefined)
+			page.depthCollapsedTo = info.depthCollapsedTo;
 	}
 	const next: Record<string, unknown> = {
 		output: "file",

@@ -25,6 +25,27 @@ import { type WebSocket } from "ws";
  * FMCP_BRIDGE_ALLOW_ANY_ORIGIN=1 is set as an escape hatch.
  */
 export declare function isAllowedOrigin(origin: string | undefined): boolean;
+/**
+ * WebSocket close code (4000-4999 is the application range) sent to the OLD connection of a file when a
+ * NEW one for the same file arrives. The plugin UI uses it to know "another window took this file" instead
+ * of guessing from connection lifetimes. Must equal FMCP_CLOSE_REPLACED in f-mcp-plugin/ui.html.
+ */
+export declare const BRIDGE_CLOSE_REPLACED = 4001;
+/** Random id of THIS bridge process, sent in `welcome` so a plugin can tell a restarted bridge from the same one. */
+export declare const BRIDGE_INSTANCE_ID: `${string}-${string}-${string}-${string}-${string}`;
+/**
+ * Error for a plugin error reply. The message stays exactly the plugin's text; networkStalled / api /
+ * waitedMs / restFallback (when the plugin sent them) become properties, so classifiers can read a flag
+ * first and keep the text match only for an older plugin.
+ */
+export declare function pluginReplyError(msg: Record<string, unknown>): Error;
+/**
+ * The structured network-failure fields of a thrown Error (networkStalled / api / waitedMs / restFallback),
+ * as a plain object for a tool's error envelope. Empty when the error carries none.
+ */
+export declare function networkFailureFields(err: unknown): Record<string, unknown>;
+/** JSON body of a tool's error envelope: the message plus the structured network fields of the thrown Error. */
+export declare function toolErrorBody(err: unknown): Record<string, unknown>;
 export interface BridgeRequest {
     id: string;
     method: string;

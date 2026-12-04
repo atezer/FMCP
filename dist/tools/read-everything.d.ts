@@ -67,6 +67,7 @@ tooLargeExtra?: Record<string, unknown>): {
     ok: false;
     error: Record<string, unknown>;
 };
+export declare function categorizeThrown(method: ReadMethod, msg: string, err?: unknown): Record<string, unknown>;
 export declare function registerReadEverythingTools(deps: ReadEverythingDeps): void;
 export {};
 //# sourceMappingURL=read-everything.d.ts.map

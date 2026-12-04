@@ -117,11 +117,17 @@ Plugin bridge bağlantı durumunu kontrol eder: plugin’in WebSocket ile bağl�
 **Usage:**
 ```javascript
 figma_get_status()
+figma_get_status({ includeGuide: true })                 // skill özlerini (≈7,9K karakter) yeniden iste
+figma_get_status({ includeGuide: 'figma-canvas-ops' })   // tek skill'in tam metni
 ```
+
+**Parameters:**
+- `includeGuide` (optional): `true` → gömülü skill özleri; skill adı → o skill'in tam metni (`skills/<ad>/SKILL.md`); `'full'` → beş skill'in tam metni. Bilinmeyen ad çağrıyı düşürmez, `guide_error` içinde geçerli adları döner.
 
 **Returns:**
 - Plugin bridge bağlantısı (port 5454), plugin "ready" durumu, mevcut dosya bilgisi
 - Bağlı dosya sayısı
+- `_bootstrap`: her yanıtta 8 temel kural ve `guide_hint`; süreçteki ilk çağrıda ek olarak skill özleri (`embedded_skills`). Davranış `FMCP_BOOTSTRAP` ile seçilir (`essentials` varsayılan, `lean`, `full`; bkz. [SETUP.md](SETUP.md#environment-variables)).
 
 **Example Response:**
 ```json
@@ -403,7 +409,7 @@ Get file structure with verbosity control.
 ```javascript
 figma_get_file_data({
   fileUrl: 'https://figma.com/design/abc123',
-  depth: 2,                  // Levels of children (0-3, default: 1)
+  depth: 2,                  // Levels of children (0-3; up to 20 with output:'file' or maxKB)
   verbosity: 'standard',     // 'summary', 'standard', 'full'
   nodeIds: ['123:456'],      // Specific nodes only (optional)
   enrich: true               // Add file statistics and health metrics
@@ -412,7 +418,7 @@ figma_get_file_data({
 
 **Parameters:**
 - `fileUrl` (optional): Figma file URL
-- `depth` (optional): Depth of children tree (max: 3)
+- `depth` (optional): Depth of children tree, integer. 0–3 by default. With `output:'file'` or `maxKB`, up to 20: the plugin then walks at most 20,000 nodes within its time limit and reports a cut in `_budgetTruncated` (`reason`, `limit`, `limitUnit`, `nodesCut`). A deeper request without `output:'file'`/`maxKB` is lowered to 3 and reported in `depthClamped` (not an error). Same rule for `figma_get_design_context`.
 - `verbosity` (optional): Data detail level
   - `'summary'`: IDs, names, types only (~90% smaller)
   - `'standard'`: Essential properties (~50% smaller)

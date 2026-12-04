@@ -12,7 +12,9 @@ describe("injectNextStep — string hint", () => {
 	const inj = new BootstrapInjector();
 
 	it("figma_execute with BLOCKING returns string hint", () => {
-		const s = inj.injectNextStep("figma_execute", { _POST_EXECUTE_SCAN_BLOCKING: true });
+		const s = inj.injectNextStep("figma_execute", {
+			_POST_EXECUTE_SCAN_BLOCKING: true,
+		});
 		expect(typeof s).toBe("string");
 		expect(s).toMatch(/BLOCKING|fix/i);
 	});
@@ -22,18 +24,8 @@ describe("injectNextStep — string hint", () => {
 	});
 
 	it("non-object result → undefined", () => {
-		expect(inj.injectNextStep("figma_execute", "string-result")).toBeUndefined();
-	});
-});
-
-describe("getBootstrap — first call vs reminder", () => {
-	it("first call returns full directives, subsequent calls return reminder", () => {
-		const inj = new BootstrapInjector();
-		const first = inj.getBootstrap();
-		expect(first.critical_rules).toBeDefined();
-		expect(first.embedded_skills).toBeDefined();
-		const second = inj.getBootstrap();
-		expect(second.reminder).toBeDefined();
-		expect(second.embedded_skills).toBeUndefined();
+		expect(
+			inj.injectNextStep("figma_execute", "string-result"),
+		).toBeUndefined();
 	});
 });

@@ -229,9 +229,9 @@ describe("read-everything through a real McpServer + SDK client", () => {
 			expect(body).toMatchObject({
 				success: false,
 				category: "PLUGIN_OUTDATED",
-				requiredPluginVersion: `>= ${FMCP_VERSION}`,
+				requiredPluginVersion: `>= ${READ_EVERYTHING_MIN_PLUGIN_VERSION}`,
 			});
-			expect(body.hint).toContain(`>= ${FMCP_VERSION}`);
+			expect(body.hint).toContain(`>= ${READ_EVERYTHING_MIN_PLUGIN_VERSION}`);
 		});
 	});
 

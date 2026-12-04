@@ -10,6 +10,25 @@ metadata:
 
 # Figma Canvas Ops — figma_execute Güvenli Kullanım Kılavuzu
 
+<!-- EMBEDDED:START -->
+## Öz
+`figma_execute` kodu yazarken:
+
+- Düz JS, top-level `await`; async sarma. Veriyi `return` ile dön; `closePlugin`, `notify`, `console.log` işe yaramaz. `import` kelimesini ad yapma; `\"` yerine düz tırnak.
+- Yalnız async API: `getNodeByIdAsync`, `getMainComponentAsync`, `importComponentByKeyAsync`, `importStyleByKeyAsync`, `importVariableByKeyAsync`, `setTextStyleIdAsync`, `setEffectStyleIdAsync`, `loadFontAsync`. Her Promise'i bekle.
+- `findAll` öncesi `currentPage.loadAsync()` (tüm belge: `loadAllPagesAsync`). Sayfa her çağrıda sıfırlanır; `await figma.setCurrentPageAsync(page)`.
+- Çağrı başına en çok 15 atomik işlem; fazlasını böl. Oluşan düğüm kimliklerini return et.
+- Zaman aşımı (okuma 15000, yazma 30000 ms; `errorCategory` TIMEOUT ya da STATE_UNKNOWN) iptal etmez: tekrar çalıştırmadan önce düğümleri okuyup doğrula.
+- `kind` COMPONENT_SET ise `importComponentSetByKeyAsync` + `defaultVariant.createInstance()` + `setProperties`; COMPONENT ise `importComponentByKeyAsync`. Yanlışı "Could not find a published component" verir.
+- Metin: `importStyleByKeyAsync` (try-catch) → `loadFontAsync(style.fontName)` → `setTextStyleIdAsync(style.id)`. Aile DS stilinden, "Inter" son çare; `fontSize`'a elle değer atama. Stilsiz metinde ağırlığı `listAvailableFontsAsync` ile denetle.
+- Renk: `fills = [figma.variables.setBoundVariableForPaint(paint, "color", v)]`; boşluk ve köşe: `setBoundVariable("paddingLeft", v)`. fills salt okunur: kopyala, ata. Renk 0–1. Alias zincirini kendin çözme (`valuesByMode` okuma); bağla.
+- `setExplicitVariableModeForCollection` koleksiyon NESNESİ ister (string kimlik olmaz): değişkeni import et, `getVariableCollectionByIdAsync` ile al.
+- Önce `appendChild`, sonra `layoutSizingHorizontal = "FILL"` ya da `layoutPositioning`. Yeni düğümü (0,0)'dan uzağa koy.
+- Hatada dur, oku, düzelt. Yazmadan sonra `figma_capture_screenshot`. `figma_instantiate_component` zaman aşarsa execute içinde import + createInstance.
+
+Tam metin: figma_get_status({includeGuide:"figma-canvas-ops"})
+<!-- EMBEDDED:END -->
+
 ## Araç Eşleme (topluluk → F-MCP)
 
 | Topluluk | F-MCP Bridge | Not |

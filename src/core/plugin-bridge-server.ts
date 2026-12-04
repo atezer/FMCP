@@ -19,7 +19,7 @@
 import { WebSocketServer, type WebSocket } from "ws";
 import { createServer, get as httpGet, request as httpRequest } from "http";
 import { execSync } from "child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { logger } from "./logger.js";
 import { auditTool, auditPlugin } from "./audit-log.js";
 import { FMCP_VERSION } from "./version.js";
@@ -48,6 +48,51 @@ export function isAllowedOrigin(origin: string | undefined): boolean {
 	if (process.env.FMCP_BRIDGE_ALLOW_ANY_ORIGIN === "1") return true;
 	if (origin === undefined || origin === "" || origin === "null") return true;
 	return /^https:\/\/([a-z0-9-]+\.)*figma\.com$/i.test(origin);
+}
+
+/**
+ * WebSocket close code (4000-4999 is the application range) sent to the OLD connection of a file when a
+ * NEW one for the same file arrives. The plugin UI uses it to know "another window took this file" instead
+ * of guessing from connection lifetimes. Must equal FMCP_CLOSE_REPLACED in f-mcp-plugin/ui.html.
+ */
+export const BRIDGE_CLOSE_REPLACED = 4001;
+
+/** Random id of THIS bridge process, sent in `welcome` so a plugin can tell a restarted bridge from the same one. */
+export const BRIDGE_INSTANCE_ID = randomUUID();
+
+/**
+ * Error for a plugin error reply. The message stays exactly the plugin's text; networkStalled / api /
+ * waitedMs / restFallback (when the plugin sent them) become properties, so classifiers can read a flag
+ * first and keep the text match only for an older plugin.
+ */
+export function pluginReplyError(msg: Record<string, unknown>): Error {
+	const err = new Error(String(msg.error)) as Error & Record<string, unknown>;
+	if (msg.networkStalled === true) err.networkStalled = true;
+	if (typeof msg.api === "string") err.api = msg.api;
+	if (typeof msg.waitedMs === "number") err.waitedMs = msg.waitedMs;
+	if (typeof msg.restFallback === "string") err.restFallback = msg.restFallback;
+	return err;
+}
+
+/**
+ * The structured network-failure fields of a thrown Error (networkStalled / api / waitedMs / restFallback),
+ * as a plain object for a tool's error envelope. Empty when the error carries none.
+ */
+export function networkFailureFields(err: unknown): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	if (!err || typeof err !== "object") return out;
+	const e = err as Record<string, unknown>;
+	if (e.networkStalled === true) out.networkStalled = true;
+	if (typeof e.api === "string") out.api = e.api;
+	if (typeof e.waitedMs === "number") out.waitedMs = e.waitedMs;
+	if (typeof e.restFallback === "string") out.restFallback = e.restFallback;
+	return out;
+}
+
+/** JSON body of a tool's error envelope: the message plus the structured network fields of the thrown Error. */
+export function toolErrorBody(err: unknown): Record<string, unknown> {
+	const error = err instanceof Error ? err.message : String(err);
+	return { success: false, error, ...networkFailureFields(err) };
 }
 
 export interface BridgeRequest {
@@ -834,7 +879,11 @@ export class PluginBridgeServer {
 									"Replaced by new connection for same file",
 								);
 								try {
-									existing.ws.close();
+									// distinguishable close code: the plugin shows "same file open in another window"
+									existing.ws.close(
+										BRIDGE_CLOSE_REPLACED,
+										"Replaced by new connection for same file",
+									);
 								} catch {
 									/* ignore */
 								}
@@ -863,6 +912,8 @@ export class PluginBridgeServer {
 							JSON.stringify({
 								type: "welcome",
 								bridgeVersion: FMCP_VERSION,
+								// v1.10.3: optional; per-process id (older plugins ignore it)
+								bridgeInstanceId: BRIDGE_INSTANCE_ID,
 								port: this.port,
 								clientId,
 								multiClient: true,
@@ -944,7 +995,9 @@ export class PluginBridgeServer {
 								msg.error,
 								durationMs,
 							);
-							p.reject(new Error(msg.error));
+							p.reject(
+								pluginReplyError(msg as unknown as Record<string, unknown>),
+							);
 						} else {
 							if (msg.result === undefined) {
 								logger.warn(
